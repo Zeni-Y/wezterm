@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(wsl --list)",
+      "Bash(wsl -l)",
+      "Bash(find C:Userszeki1.configweztermreferencesdotfiles -name *.lua -o -name wezterm*)",
+      "Bash(find C:Userszeki1.configweztermreferencesdotfiles -path *wezterm*)"
+    ]
+  }
+}

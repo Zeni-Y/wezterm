@@ -1,0 +1,27 @@
+[
+  {
+    "workspace": "wsl-wezterm",
+    "wsl_distro": "Ubuntu-24.04",
+    "cwd": "/mnt/c/Users/zeki1/.config/wezterm"
+  },
+  {
+    "workspace": "hg2d1-home",
+    "ssh_host": "hg2d1",
+    "cwd": "/home/zenimoto"
+  },
+  {
+    "workspace": "hg2d1-chezmoi",
+    "ssh_host": "hg2d1",
+    "cwd": "/home/zenimoto/.local/share/chezmoi"
+  },
+  {
+    "workspace": "example-wsl",
+    "wsl_distro": "Ubuntu-24.04",
+    "cwd": "/home/zenimoto",
+    "tabs": [{ "cmd": "nvim ." }, {}]
+  },
+  {
+    "workspace": "local-root",
+    "cwd": "/mnt/c/Users/zeki1"
+  }
+]
