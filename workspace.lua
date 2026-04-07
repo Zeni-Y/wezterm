@@ -66,6 +66,81 @@ local function parse_ssh_hosts()
     return hosts
 end
 
+local function fetch_directories(host_id)
+    local cmd
+    if host_id == 'local' then
+        cmd = { 'find', wezterm.home_dir, '-maxdepth', '3', '-type', 'd' }
+    elseif host_id:match('^ssh:') then
+        local host = host_id:match('^ssh:(.+)$')
+        cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                host, 'find ~ -maxdepth 3 -type d' }
+    elseif host_id:match('^wsl:') then
+        local distro = host_id:match('^wsl:(.+)$')
+        cmd = { 'wsl', '-d', distro, 'sh', '-c', 'find ~ -maxdepth 3 -type d' }
+    else
+        return {}
+    end
+    local ok, stdout, _ = wezterm.run_child_process(cmd)
+    if not ok then return {} end
+    local dirs = {}
+    for line in stdout:gmatch('[^\n\r]+') do
+        if line ~= '' then table.insert(dirs, line) end
+    end
+    table.sort(dirs)
+    return dirs
+end
+
+local function find_existing_project(host_id, cwd)
+    local projects = load_projects()
+    for name, project in pairs(projects) do
+        if project.cwd == cwd then
+            if host_id == 'local' and not project.ssh_host and not project.wsl_distro then
+                return project
+            elseif host_id:match('^ssh:') then
+                local host = host_id:match('^ssh:(.+)$')
+                if project.ssh_host == host then return project end
+            elseif host_id:match('^wsl:') then
+                local distro = host_id:match('^wsl:(.+)$')
+                if project.wsl_distro == distro then return project end
+            end
+        end
+    end
+    return nil
+end
+
+local function build_new_project(host_id, cwd)
+    local basename = cwd:match('[^/]+$') or cwd
+    local ws_name = basename
+    if host_id ~= 'local' then
+        ws_name = basename .. '-' .. (host_id:match('^%a+:(.+)$') or host_id)
+    end
+    local projects = load_projects()
+    local final = ws_name
+    local i = 2
+    while projects[final] do final = ws_name .. '-' .. i; i = i + 1 end
+
+    local project = { workspace = final, cwd = cwd }
+    if host_id:match('^ssh:') then
+        project.ssh_host = host_id:match('^ssh:(.+)$')
+    elseif host_id:match('^wsl:') then
+        project.wsl_distro = host_id:match('^wsl:(.+)$')
+    end
+    return project
+end
+
+local function save_project(new_project)
+    local list = {}
+    local f = io.open(projects_file, 'r')
+    if f then
+        local ok, parsed = pcall(wezterm.json_parse, f:read('*a'))
+        f:close()
+        if ok and type(parsed) == 'table' then list = parsed end
+    end
+    table.insert(list, new_project)
+    local f2 = io.open(projects_file, 'w')
+    if f2 then f2:write(wezterm.json_encode(list)); f2:close() end
+end
+
 local function get_active_workspaces()
     local active = {}
     for _, win in ipairs(mux.all_windows()) do
@@ -246,7 +321,7 @@ local function switch_or_start_project(window, pane, id)
             window:perform_action(
                 act.SwitchToWorkspace {
                     name = ssh_host,
-                    spawn = { args = build_ssh_args(ssh_host, nil, nil) },
+                    spawn = { args = build_ssh_args(ssh_host, nil, nil), domain = { DomainName = 'local' } },
                 },
                 pane
             )
@@ -268,15 +343,20 @@ local function switch_or_start_project(window, pane, id)
         if project and project.ssh_host then
             local first_tab = project.tabs and project.tabs[1]
             spawn.args = build_ssh_args(project.ssh_host, project.cwd, first_tab and first_tab.cmd)
+            spawn.domain = { DomainName = 'local' }
         else
-            spawn.cwd = project and project.cwd or wezterm.home_dir
             if project and project.wsl_distro then
                 local distro = project.wsl_distro
+                spawn.cwd = project.cwd
                 if distro == true then
                     spawn.domain = { DomainName = 'WSL' }
                 else
                     spawn.domain = { DomainName = 'WSL:' .. distro }
                 end
+            else
+                -- Local workspace: open at home with default shell
+                spawn.cwd = wezterm.home_dir
+                spawn.domain = { DomainName = 'local' }
             end
         end
 
@@ -288,58 +368,6 @@ local function switch_or_start_project(window, pane, id)
         if project and project.tabs then
             setup_project_tabs(project)
         end
-    end
-end
-
-local function open_project_in_new_tab(window, pane, id)
-    if id:match('^header:') then return end
-
-    local mux_win = window:mux_window()
-
-    local ws_name = id:match('^workspace:(.+)$')
-    if ws_name then
-        mux_win:spawn_tab({})
-        return
-    end
-
-    local ssh_host = id:match('^ssh:(.+)$')
-    if ssh_host then
-        mux_win:spawn_tab({ args = build_ssh_args(ssh_host, nil, nil) })
-        return
-    end
-
-    local name = id:match('^project:(.+)$')
-    if not name then return end
-
-    local projects = load_projects()
-    local project = projects[name]
-
-    local tab, new_pane
-    if project and project.ssh_host then
-        local first_tab = project.tabs and project.tabs[1]
-        tab, new_pane = mux_win:spawn_tab({
-            args = build_ssh_args(project.ssh_host, project.cwd, first_tab and first_tab.cmd)
-        })
-    else
-        local spawn = {}
-        if project and project.wsl_distro then
-            local distro = project.wsl_distro
-            spawn.domain = distro == true
-                and { DomainName = 'WSL' }
-                or  { DomainName = 'WSL:' .. distro }
-        end
-        tab, new_pane = mux_win:spawn_tab(spawn)
-        if project and project.cwd then
-            new_pane:send_text('cd ' .. project.cwd .. '\n')
-        end
-        local first_tab = project and project.tabs and project.tabs[1]
-        if first_tab and first_tab.cmd then
-            new_pane:send_text(first_tab.cmd .. '\n')
-        end
-    end
-
-    if new_pane then
-        set_pane_project(new_pane:pane_id(), name)
     end
 end
 
@@ -491,23 +519,80 @@ function M.project_launcher_action()
                 title = 'Switch to Project',
                 choices = choices,
                 fuzzy = true,
-                action = wezterm.action_callback(function(_, _, id, _)
-                    if not id or id:match('^header:') then return end
+                action = wezterm.action_callback(function(inner_window, inner_pane, id, label)
+                    if id then
+                        switch_or_start_project(inner_window, inner_pane, id)
+                    end
+                end),
+            },
+            pane
+        )
+    end)
+end
 
+-- Create workspace action: select host → select directory → save & open
+function M.create_workspace_action()
+    return wezterm.action_callback(function(window, pane)
+        local host_choices = { { id = 'local', label = '  local' } }
+        for _, host in ipairs(parse_ssh_hosts()) do
+            table.insert(host_choices, { id = 'ssh:' .. host, label = '  SSH: ' .. host })
+        end
+        local ok, stdout, _ = wezterm.run_child_process({ 'wsl', '--list', '--quiet' })
+        if ok then
+            stdout = stdout:gsub('%z', ''):gsub('\r', '')
+            for line in stdout:gmatch('[^\n]+') do
+                if line ~= '' then
+                    table.insert(host_choices, { id = 'wsl:' .. line, label = '  WSL: ' .. line })
+                end
+            end
+        end
+
+        window:perform_action(
+            act.InputSelector {
+                title = 'New Workspace - Select Host',
+                choices = host_choices,
+                fuzzy = true,
+                action = wezterm.action_callback(function(_, _, host_id)
+                    if not host_id then return end
+                    -- Local: skip directory picker, open at home directly
+                    if host_id == 'local' then
+                        local cwd = wezterm.home_dir
+                        local existing = find_existing_project(host_id, cwd)
+                        if existing then
+                            window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
+                            switch_or_start_project(window, pane, 'project:' .. existing.workspace)
+                        else
+                            local project = build_new_project(host_id, cwd)
+                            save_project(project)
+                            switch_or_start_project(window, pane, 'project:' .. project.workspace)
+                        end
+                        return
+                    end
+                    local dirs = fetch_directories(host_id)
+                    if #dirs == 0 then
+                        window:toast_notification('WezTerm', 'No directories found on ' .. host_id, nil, 3000)
+                        return
+                    end
+                    local dir_choices = {}
+                    for _, d in ipairs(dirs) do
+                        table.insert(dir_choices, { id = d, label = d })
+                    end
                     window:perform_action(
                         act.InputSelector {
-                            title = 'Open as...',
-                            choices = {
-                                { id = 'switch', label = '  Switch Workspace' },
-                                { id = 'tab',    label = '  New Tab' },
-                            },
-                            fuzzy = false,
-                            action = wezterm.action_callback(function(w2, p2, action_id)
-                                if action_id == 'switch' then
-                                    switch_or_start_project(w2, p2, id)
-                                elseif action_id == 'tab' then
-                                    open_project_in_new_tab(w2, p2, id)
+                            title = 'New Workspace - Select Directory',
+                            choices = dir_choices,
+                            fuzzy = true,
+                            action = wezterm.action_callback(function(_, _, cwd)
+                                if not cwd then return end
+                                local existing = find_existing_project(host_id, cwd)
+                                if existing then
+                                    window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
+                                    switch_or_start_project(window, pane, 'project:' .. existing.workspace)
+                                    return
                                 end
+                                local project = build_new_project(host_id, cwd)
+                                save_project(project)
+                                switch_or_start_project(window, pane, 'project:' .. project.workspace)
                             end),
                         },
                         pane
