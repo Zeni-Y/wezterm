@@ -69,7 +69,16 @@ end
 local function fetch_directories(host_id)
     local cmd
     if host_id == 'local' then
-        cmd = { 'find', wezterm.home_dir, '-maxdepth', '3', '-type', 'd' }
+        if wezterm.target_triple:match('windows') then
+            cmd = {
+                'powershell.exe', '-NoProfile', '-Command',
+                '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;' ..
+                'Get-ChildItem -Path $HOME -Directory -Recurse -Depth 2 |' ..
+                'Select-Object -ExpandProperty FullName',
+            }
+        else
+            cmd = { 'find', wezterm.home_dir, '-maxdepth', '3', '-type', 'd' }
+        end
     elseif host_id:match('^ssh:') then
         local host = host_id:match('^ssh:(.+)$')
         cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
@@ -80,12 +89,17 @@ local function fetch_directories(host_id)
     else
         return {}
     end
-    local ok, stdout, _ = wezterm.run_child_process(cmd)
+    wezterm.log_info('[fetch_directories] host=' .. host_id .. ' cmd=' .. table.concat(cmd, ' '))
+    local ok, stdout, stderr = wezterm.run_child_process(cmd)
+    wezterm.log_info('[fetch_directories] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout .. ' stderr=' .. (stderr or ''))
     if not ok then return {} end
+    stdout = stdout:gsub('%z', ''):gsub('\r', '')
     local dirs = {}
-    for line in stdout:gmatch('[^\n\r]+') do
+    for line in stdout:gmatch('[^\n]+') do
         if line ~= '' then table.insert(dirs, line) end
     end
+    wezterm.log_info('[fetch_directories] found ' .. #dirs .. ' dirs')
+    if #dirs > 0 then wezterm.log_info('[fetch_directories] first=' .. dirs[1]) end
     table.sort(dirs)
     return dirs
 end
@@ -109,7 +123,7 @@ local function find_existing_project(host_id, cwd)
 end
 
 local function build_new_project(host_id, cwd)
-    local basename = cwd:match('[^/]+$') or cwd
+    local basename = cwd:match('[^\\/]+$') or cwd
     local ws_name = basename
     if host_id ~= 'local' then
         ws_name = basename .. '-' .. (host_id:match('^%a+:(.+)$') or host_id)
@@ -354,8 +368,7 @@ local function switch_or_start_project(window, pane, id)
                     spawn.domain = { DomainName = 'WSL:' .. distro }
                 end
             else
-                -- Local workspace: open at home with default shell
-                spawn.cwd = wezterm.home_dir
+                spawn.cwd = project and project.cwd or wezterm.home_dir
                 spawn.domain = { DomainName = 'local' }
             end
         end
@@ -554,20 +567,6 @@ function M.create_workspace_action()
                 fuzzy = true,
                 action = wezterm.action_callback(function(_, _, host_id)
                     if not host_id then return end
-                    -- Local: skip directory picker, open at home directly
-                    if host_id == 'local' then
-                        local cwd = wezterm.home_dir
-                        local existing = find_existing_project(host_id, cwd)
-                        if existing then
-                            window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
-                            switch_or_start_project(window, pane, 'project:' .. existing.workspace)
-                        else
-                            local project = build_new_project(host_id, cwd)
-                            save_project(project)
-                            switch_or_start_project(window, pane, 'project:' .. project.workspace)
-                        end
-                        return
-                    end
                     local dirs = fetch_directories(host_id)
                     if #dirs == 0 then
                         window:toast_notification('WezTerm', 'No directories found on ' .. host_id, nil, 3000)
