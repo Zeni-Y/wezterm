@@ -1,6 +1,7 @@
 local wezterm = require 'wezterm'
 local act = wezterm.action
 local mux = wezterm.mux
+local frecency = require 'frecency'
 
 local M = {}
 
@@ -202,10 +203,15 @@ local function build_project_choices()
         end
     end
 
-    table.sort(project_items, function(a, b)
+    local launcher_scores = frecency.scores('launcher')
+    local function launcher_sort(a, b)
         if a.is_active ~= b.is_active then return a.is_active end
+        local sa, sb = launcher_scores[a.id] or 0, launcher_scores[b.id] or 0
+        if sa ~= sb then return sa > sb end
         return a.label < b.label
-    end)
+    end
+
+    table.sort(project_items, launcher_sort)
 
     -- SSH hosts from ~/.ssh/config (not already defined as projects)
     for _, host in ipairs(parse_ssh_hosts()) do
@@ -220,10 +226,7 @@ local function build_project_choices()
         end
     end
 
-    table.sort(ssh_items, function(a, b)
-        if a.is_active ~= b.is_active then return a.is_active end
-        return a.label < b.label
-    end)
+    table.sort(ssh_items, launcher_sort)
 
     -- Assemble with section headers
     local choices = {}
@@ -318,6 +321,8 @@ end
 
 local function switch_or_start_project(window, pane, id)
     if id:match('^header:') then return end
+
+    frecency.touch('launcher', id)
 
     local ws_name = id:match('^workspace:(.+)$')
     if ws_name then
@@ -560,6 +565,8 @@ function M.create_workspace_action()
             end
         end
 
+        frecency.sort_by_frecency(host_choices, 'new_ws_host')
+
         window:perform_action(
             act.InputSelector {
                 title = 'New Workspace - Select Host',
@@ -567,6 +574,7 @@ function M.create_workspace_action()
                 fuzzy = true,
                 action = wezterm.action_callback(function(_, _, host_id)
                     if not host_id then return end
+                    frecency.touch('new_ws_host', host_id)
                     local dirs = fetch_directories(host_id)
                     if #dirs == 0 then
                         window:toast_notification('WezTerm', 'No directories found on ' .. host_id, nil, 3000)
@@ -576,6 +584,8 @@ function M.create_workspace_action()
                     for _, d in ipairs(dirs) do
                         table.insert(dir_choices, { id = d, label = d })
                     end
+                    local dir_scope = 'new_ws_dir:' .. host_id
+                    frecency.sort_by_frecency(dir_choices, dir_scope)
                     window:perform_action(
                         act.InputSelector {
                             title = 'New Workspace - Select Directory',
@@ -583,6 +593,7 @@ function M.create_workspace_action()
                             fuzzy = true,
                             action = wezterm.action_callback(function(_, _, cwd)
                                 if not cwd then return end
+                                frecency.touch(dir_scope, cwd)
                                 local existing = find_existing_project(host_id, cwd)
                                 if existing then
                                     window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
