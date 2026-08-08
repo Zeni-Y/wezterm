@@ -10,8 +10,10 @@
   appearance.lua      # 外観設定（ウィンドウ / ワークスペースバー / カラー / フォント）
   keybinds.lua        # キーバインド定義
   workspace.lua       # プロジェクトワークスペースシステム
+  frecency.lua        # 候補の使用頻度スコアリング（後述）
 
 ~/.config/wezterm/workspace.json  # プロジェクト定義ファイル（後述）
+~/.config/wezterm/frecency.json   # 使用頻度の記録（自動生成、gitignore 対象）
 ```
 
 ## 設定のライフサイクル
@@ -126,6 +128,13 @@
 `Ctrl+w f` でプロジェクトランチャーを開く。
 `~/.config/wezterm/workspace.json` からプロジェクト定義を読み込む。
 `~/.ssh/config` の Host エントリも自動的にランチャーに表示される（`[SSH]` プレフィックス付き）。
+
+### 候補の並び順（頻度順）
+
+`Ctrl+w f`（プロジェクトランチャー）と `Ctrl+w n`（新規ワークスペース作成のホスト/ディレクトリ選択）は、
+zoxide / fzf と同様の frecency（頻度 + 直近性）アルゴリズムで候補を並べ替える（`frecency.lua`）。
+選択するたびにスコアが加算され、直近の選択ほど重みが大きくなる。記録は `~/.config/wezterm/frecency.json`
+に永続化され、WezTerm を再起動しても引き継がれる（gitignore 対象）。
 
 ### workspace.json の書き方
 
