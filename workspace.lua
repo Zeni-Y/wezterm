@@ -144,7 +144,10 @@ local function list_directory(window, host_id, path, quiet)
         cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, posix_cmd }
     elseif host_id:match('^wsl:') then
         local distro = host_id:match('^wsl:(.+)$')
-        cmd = { 'wsl', '-d', distro, 'sh', '-c', posix_cmd }
+        -- --exec 必須: なしだと wsl.exe が引数をスペースで再連結してシェルに渡すため
+        -- クォートが落ち、`sh -c cd` までしか意図通り動かない。残りの pwd/find は
+        -- wezterm.exe の cwd (インストール先) で実行されてしまう
+        cmd = { 'wsl', '-d', distro, '--exec', 'sh', '-c', posix_cmd }
     else
         return nil
     end
