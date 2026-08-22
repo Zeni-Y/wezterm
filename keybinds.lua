@@ -59,6 +59,7 @@ M.keys = {
     { key = ':', mods = 'LEADER|SHIFT', action = act.ActivateCommandPalette },               -- command palette
     { key = 'r', mods = 'LEADER',       action = act.ReloadConfiguration },                  -- reload config
     { key = 'b', mods = 'LEADER|CTRL',  action = act.SendKey { key = 'b', mods = 'CTRL' } }, -- pass Ctrl+b to inner multiplexer
+    { key = 'l', mods = 'LEADER',       action = act.ShowDebugOverlay },                     -- log / debug overlay (wezterm.log_info output)
 }
 
 -- ============================================

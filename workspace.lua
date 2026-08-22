@@ -5,6 +5,45 @@ local frecency = require 'frecency'
 
 local M = {}
 
+-- Tagged logger. View with the debug overlay (leader -> L) or by launching
+-- wezterm.exe from a terminal, where wezterm.log_info also goes to stderr.
+local function log(msg)
+    wezterm.log_info('[workspace] ' .. msg)
+end
+
+-- ============================================
+-- Connection Status (for status bar / notifications)
+-- ============================================
+-- wezterm.GLOBAL.connection_status = { text, state('connecting'|'ok'|'error'), expires_at }
+-- Read by appearance.lua's update-status handler to render a status-bar indicator.
+-- Also fires a toast immediately, since update-status can't repaint mid blocking call
+-- (fetch_directories / ssh connect run synchronously on the GUI thread).
+local function set_connection_status(window, text, state, ttl)
+    log('status[' .. state .. ']: ' .. text .. ' (window=' .. tostring(window) .. ')')
+    wezterm.GLOBAL.connection_status = {
+        text = text,
+        state = state,
+        expires_at = os.time() + (ttl or 5),
+    }
+    if window then
+        local ok, err = pcall(function()
+            window:toast_notification('WezTerm', text, nil, state == 'error' and 6000 or 3000)
+        end)
+        if not ok then
+            log('toast_notification failed: ' .. tostring(err))
+        end
+    else
+        log('status set with no window handle -- toast skipped')
+    end
+end
+
+function M.get_connection_status()
+    local s = wezterm.GLOBAL.connection_status
+    if not s then return nil end
+    if os.time() > s.expires_at then return nil end
+    return s
+end
+
 -- ============================================
 -- Pane Project Tracking
 -- ============================================
@@ -67,8 +106,9 @@ local function parse_ssh_hosts()
     return hosts
 end
 
-local function fetch_directories(host_id)
+local function fetch_directories(window, host_id)
     local cmd
+    local is_remote = host_id ~= 'local'
     if host_id == 'local' then
         if wezterm.target_triple:match('windows') then
             cmd = {
@@ -90,10 +130,21 @@ local function fetch_directories(host_id)
     else
         return {}
     end
+
+    if is_remote then
+        set_connection_status(window, '接続中: ' .. host_id, 'connecting', 30)
+    end
+
     wezterm.log_info('[fetch_directories] host=' .. host_id .. ' cmd=' .. table.concat(cmd, ' '))
     local ok, stdout, stderr = wezterm.run_child_process(cmd)
     wezterm.log_info('[fetch_directories] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout .. ' stderr=' .. (stderr or ''))
-    if not ok then return {} end
+    if not ok then
+        if is_remote then
+            local detail = stderr and stderr:gsub('%s+$', '') or ''
+            set_connection_status(window, '接続失敗: ' .. host_id .. (detail ~= '' and (' (' .. detail .. ')') or ''), 'error', 10)
+        end
+        return {}
+    end
     stdout = stdout:gsub('%z', ''):gsub('\r', '')
     local dirs = {}
     for line in stdout:gmatch('[^\n]+') do
@@ -102,6 +153,11 @@ local function fetch_directories(host_id)
     wezterm.log_info('[fetch_directories] found ' .. #dirs .. ' dirs')
     if #dirs > 0 then wezterm.log_info('[fetch_directories] first=' .. dirs[1]) end
     table.sort(dirs)
+
+    if is_remote then
+        set_connection_status(window, '接続成功: ' .. host_id .. ' (' .. #dirs .. ' dirs)', 'ok', 5)
+    end
+
     return dirs
 end
 
@@ -248,11 +304,17 @@ local function build_project_choices()
     return choices, projects
 end
 
+-- Single-quote a value for safe use in a remote shell command (handles spaces / symbols
+-- in directory names, e.g. from `find` output).
+local function shell_quote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
 -- Build SSH args for spawn_tab / SwitchToWorkspace spawn
 local function build_ssh_args(ssh_host, cwd, cmd)
     local remote = {}
     if cwd then
-        table.insert(remote, 'cd ' .. cwd)
+        table.insert(remote, 'cd ' .. shell_quote(cwd))
     end
     if cmd then
         table.insert(remote, cmd .. '; $SHELL -l')
@@ -260,6 +322,25 @@ local function build_ssh_args(ssh_host, cwd, cmd)
         table.insert(remote, '$SHELL -l')
     end
     return { 'ssh', '-t', ssh_host, table.concat(remote, ' && ') }
+end
+
+-- Verify a newly-spawned workspace actually appeared in the mux. act.SwitchToWorkspace
+-- with a `spawn` table fails silently (no error, no toast) if the spawn itself errors out
+-- before a pane exists, so this is the only way to catch a truly "no reaction" case.
+local function verify_workspace_appeared(window, name, label)
+    log('verify_workspace_appeared: scheduled check for name=' .. name .. ' in 3s')
+    wezterm.time.call_after(3, function()
+        local names = wezterm.mux.get_workspace_names()
+        local exists = false
+        for _, n in ipairs(names) do
+            if n == name then exists = true; break end
+        end
+        log('verify_workspace_appeared: name=' .. name .. ' exists=' .. tostring(exists)
+            .. ' all_workspaces=[' .. table.concat(names, ', ') .. ']')
+        if not exists then
+            set_connection_status(window, '接続失敗(反応なし): ' .. (label or name), 'error', 10)
+        end
+    end)
 end
 
 local function setup_project_tabs(project)
@@ -304,7 +385,7 @@ local function setup_project_tabs(project)
                     tab, pane = mux_win:spawn_tab(tab_spawn)
                 end
                 if project.cwd then
-                    pane:send_text('cd ' .. project.cwd .. '\n')
+                    pane:send_text('cd ' .. shell_quote(project.cwd) .. '\n')
                 end
                 if tab_config.cmd then
                     pane:send_text(tab_config.cmd .. '\n')
@@ -319,14 +400,21 @@ local function setup_project_tabs(project)
     end)
 end
 
-local function switch_or_start_project(window, pane, id)
-    if id:match('^header:') then return end
+local function switch_or_start_project_impl(window, pane, id)
+    log('switch_or_start_project: id=' .. tostring(id) .. ' window=' .. tostring(window) .. ' pane=' .. tostring(pane))
+
+    if id:match('^header:') then
+        log('  -> header row, ignoring')
+        return
+    end
 
     frecency.touch('launcher', id)
 
     local ws_name = id:match('^workspace:(.+)$')
     if ws_name then
+        log('  branch=ad-hoc-workspace name=' .. ws_name)
         window:perform_action(act.SwitchToWorkspace { name = ws_name }, pane)
+        log('  perform_action(SwitchToWorkspace) returned')
         return
     end
 
@@ -334,35 +422,58 @@ local function switch_or_start_project(window, pane, id)
     local ssh_host = id:match('^ssh:(.+)$')
     if ssh_host then
         local active = get_active_workspaces()
+        log('  branch=ssh-host host=' .. ssh_host .. ' already_active=' .. tostring(active[ssh_host] and true or false))
         if active[ssh_host] then
             window:perform_action(act.SwitchToWorkspace { name = ssh_host }, pane)
+            log('  perform_action(SwitchToWorkspace, no spawn) returned')
         else
+            local ssh_args = build_ssh_args(ssh_host, nil, nil)
+            log('  spawn args=' .. table.concat(ssh_args, ' '))
+            set_connection_status(window, '接続中: ssh:' .. ssh_host, 'connecting', 15)
             window:perform_action(
                 act.SwitchToWorkspace {
                     name = ssh_host,
-                    spawn = { args = build_ssh_args(ssh_host, nil, nil), domain = { DomainName = 'local' } },
+                    spawn = { args = ssh_args, domain = { DomainName = 'local' } },
                 },
                 pane
             )
+            log('  perform_action(SwitchToWorkspace, spawn) returned')
+            verify_workspace_appeared(window, ssh_host, 'ssh:' .. ssh_host)
         end
         return
     end
 
     local name = id:match('^project:(.+)$')
-    if not name then return end
+    if not name then
+        log('  -> id matched no known pattern, ignoring')
+        return
+    end
 
     local active = get_active_workspaces()
     local projects = load_projects()
     local project = projects[name]
+    log('  branch=project name=' .. name
+        .. ' already_active=' .. tostring(active[name] and true or false)
+        .. ' project_found=' .. tostring(project ~= nil))
+    if project then
+        log('  project detail: cwd=' .. tostring(project.cwd)
+            .. ' ssh_host=' .. tostring(project.ssh_host)
+            .. ' wsl_distro=' .. tostring(project.wsl_distro))
+    end
 
     if active[name] then
         window:perform_action(act.SwitchToWorkspace { name = name }, pane)
+        log('  perform_action(SwitchToWorkspace, no spawn) returned')
     else
         local spawn = {}
+        local label = name
         if project and project.ssh_host then
             local first_tab = project.tabs and project.tabs[1]
             spawn.args = build_ssh_args(project.ssh_host, project.cwd, first_tab and first_tab.cmd)
             spawn.domain = { DomainName = 'local' }
+            label = 'ssh:' .. project.ssh_host
+            log('  spawn.args=' .. table.concat(spawn.args, ' '))
+            set_connection_status(window, '接続中: ' .. label, 'connecting', 15)
         else
             if project and project.wsl_distro then
                 local distro = project.wsl_distro
@@ -372,9 +483,11 @@ local function switch_or_start_project(window, pane, id)
                 else
                     spawn.domain = { DomainName = 'WSL:' .. distro }
                 end
+                log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=' .. tostring(spawn.domain.DomainName))
             else
                 spawn.cwd = project and project.cwd or wezterm.home_dir
                 spawn.domain = { DomainName = 'local' }
+                log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=local')
             end
         end
 
@@ -382,10 +495,23 @@ local function switch_or_start_project(window, pane, id)
             act.SwitchToWorkspace { name = name, spawn = spawn },
             pane
         )
+        log('  perform_action(SwitchToWorkspace, spawn) returned')
+        verify_workspace_appeared(window, name, label)
 
         if project and project.tabs then
+            log('  scheduling setup_project_tabs, ' .. #project.tabs .. ' tab(s)')
             setup_project_tabs(project)
         end
+    end
+end
+
+-- Wrapped so a Lua error deep in the chain (bad ssh config entry, malformed project
+-- entry, etc.) surfaces as a status/toast instead of doing nothing visibly.
+local function switch_or_start_project(window, pane, id)
+    local ok, err = pcall(switch_or_start_project_impl, window, pane, id)
+    if not ok then
+        wezterm.log_error('[switch_or_start_project] ' .. tostring(err))
+        set_connection_status(window, 'エラー: ' .. tostring(err), 'error', 12)
     end
 end
 
@@ -563,6 +689,74 @@ function M.project_launcher_action()
     end)
 end
 
+-- State handed from the host-selector callback to the 'workspace-dir-select' event
+-- handler below. Must live in wezterm.GLOBAL, not a module-local: wezterm evaluates
+-- the config in a pool of Lua contexts, and the EmitEvent dispatch can run the handler
+-- in a different context from the one that set the state (observed as "fired with no
+-- pending state"). GLOBAL is the only store shared across those contexts; JSON is used
+-- because GLOBAL tables come back as userdata proxies.
+
+-- Opens the directory selector. Runs as a normal event handler (via EmitEvent) rather
+-- than inside the host InputSelector's action callback -- see the comment at the emit
+-- site for why the nested/call_after variants silently break in this build.
+wezterm.on('workspace-dir-select', function(window, pane)
+    local raw = wezterm.GLOBAL.pending_dir_select
+    wezterm.GLOBAL.pending_dir_select = nil
+    if not raw then
+        log('workspace-dir-select fired with no pending state, ignoring')
+        return
+    end
+    local ok_parse, p = pcall(wezterm.json_parse, raw)
+    if not ok_parse or not p then
+        log('workspace-dir-select: failed to parse pending state, ignoring: ' .. tostring(p))
+        return
+    end
+    local host_id, dir_scope = p.host_id, p.dir_scope
+    log('workspace-dir-select: opening directory InputSelector with ' .. #p.dir_choices
+        .. ' choice(s), window=' .. tostring(window) .. ' pane=' .. tostring(pane))
+    window:perform_action(
+        act.InputSelector {
+            title = 'New Workspace - Select Directory',
+            choices = p.dir_choices,
+            fuzzy = true,
+            action = wezterm.action_callback(function(dir_window, dir_pane, cwd)
+                log('directory selected: cwd=' .. tostring(cwd)
+                    .. ' host_id=' .. tostring(host_id)
+                    .. ' dir_window=' .. tostring(dir_window)
+                    .. ' dir_pane=' .. tostring(dir_pane))
+                if not cwd then
+                    log('  -> cancelled (no cwd)')
+                    return
+                end
+                frecency.touch(dir_scope, cwd)
+                local ok, err = pcall(function()
+                    local existing = find_existing_project(host_id, cwd)
+                    log('  find_existing_project -> ' .. tostring(existing and existing.workspace or nil))
+                    if existing then
+                        dir_window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
+                        switch_or_start_project(dir_window, dir_pane, 'project:' .. existing.workspace)
+                        return
+                    end
+                    local project = build_new_project(host_id, cwd)
+                    log('  build_new_project -> workspace=' .. project.workspace)
+                    save_project(project)
+                    log('  save_project done, calling switch_or_start_project')
+                    switch_or_start_project(dir_window, dir_pane, 'project:' .. project.workspace)
+                    log('  switch_or_start_project call returned')
+                end)
+                if not ok then
+                    wezterm.log_error('[create_workspace_action] ' .. tostring(err))
+                    set_connection_status(dir_window, 'エラー: ' .. tostring(err), 'error', 12)
+                else
+                    log('  directory-select handler completed without error')
+                end
+            end),
+        },
+        pane
+    )
+    log('workspace-dir-select: perform_action(directory InputSelector) returned')
+end)
+
 -- Create workspace action: select host → select directory → save & open
 function M.create_workspace_action()
     return wezterm.action_callback(function(window, pane)
@@ -587,12 +781,25 @@ function M.create_workspace_action()
                 title = 'New Workspace - Select Host',
                 choices = host_choices,
                 fuzzy = true,
-                action = wezterm.action_callback(function(_, _, host_id)
-                    if not host_id then return end
+                -- IMPORTANT: use the window/pane wezterm hands to *this* callback, not the
+                -- outer create_workspace_action ones. Once the host-selector overlay closes,
+                -- the outer `pane` id can already be stale ("pane id N is not valid"), which
+                -- silently aborted perform_action() with no visible error -- that was the
+                -- root cause of the "no reaction" bug.
+                action = wezterm.action_callback(function(host_window, host_pane, host_id)
+                    log('host selected: host_id=' .. tostring(host_id) .. ' host_window=' .. tostring(host_window) .. ' host_pane=' .. tostring(host_pane))
+                    if not host_id then
+                        log('  -> cancelled (no host_id)')
+                        return
+                    end
                     frecency.touch('new_ws_host', host_id)
-                    local dirs = fetch_directories(host_id)
+                    local dirs = fetch_directories(host_window, host_id)
+                    log('  fetch_directories returned ' .. #dirs .. ' dir(s)')
                     if #dirs == 0 then
-                        window:toast_notification('WezTerm', 'No directories found on ' .. host_id, nil, 3000)
+                        if host_id == 'local' then
+                            host_window:toast_notification('WezTerm', 'No directories found on local', nil, 3000)
+                        end
+                        log('  -> no directories, stopping here')
                         return
                     end
                     local dir_choices = {}
@@ -601,27 +808,21 @@ function M.create_workspace_action()
                     end
                     local dir_scope = 'new_ws_dir:' .. host_id
                     frecency.sort_by_frecency(dir_choices, dir_scope)
-                    window:perform_action(
-                        act.InputSelector {
-                            title = 'New Workspace - Select Directory',
-                            choices = dir_choices,
-                            fuzzy = true,
-                            action = wezterm.action_callback(function(_, _, cwd)
-                                if not cwd then return end
-                                frecency.touch(dir_scope, cwd)
-                                local existing = find_existing_project(host_id, cwd)
-                                if existing then
-                                    window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
-                                    switch_or_start_project(window, pane, 'project:' .. existing.workspace)
-                                    return
-                                end
-                                local project = build_new_project(host_id, cwd)
-                                save_project(project)
-                                switch_or_start_project(window, pane, 'project:' .. project.workspace)
-                            end),
-                        },
-                        pane
-                    )
+                    -- Hand off to the 'workspace-dir-select' event handler instead of opening
+                    -- the second InputSelector here. In this wezterm build, continuations set
+                    -- up inside an InputSelector action callback are unreliable: a directly
+                    -- nested selector renders but its Enter callback never fires, and
+                    -- wezterm.time.call_after scheduled here never fires at all (wezterm/wezterm
+                    -- #3026 territory). EmitEvent goes through the normal action-dispatch
+                    -- queue, so the handler runs after this overlay has fully closed.
+                    wezterm.GLOBAL.pending_dir_select = wezterm.json_encode({
+                        host_id = host_id,
+                        dir_choices = dir_choices,
+                        dir_scope = dir_scope,
+                    })
+                    log('  emitting workspace-dir-select with ' .. #dir_choices .. ' choice(s)')
+                    host_window:perform_action(act.EmitEvent 'workspace-dir-select', host_pane)
+                    log('  perform_action(EmitEvent workspace-dir-select) returned')
                 end),
             },
             pane

@@ -139,6 +139,20 @@ function M.apply(config)
             table.insert(right_items, { Background = { Color = 'none' } })
         end
 
+        local conn = workspace.get_connection_status()
+        if conn then
+            local bg = conn.state == 'connecting' and '#7aa2f7'
+                or conn.state == 'error' and '#f7768e'
+                or '#9ece6a'
+            local icon = conn.state == 'connecting' and '⋯ ' or conn.state == 'error' and '✗ ' or '✓ '
+            table.insert(right_items, { Foreground = { Color = '#1a1b26' } })
+            table.insert(right_items, { Background = { Color = bg } })
+            table.insert(right_items, { Attribute = { Intensity = 'Bold' } })
+            table.insert(right_items, { Text = ' ' .. icon .. conn.text .. ' ' })
+            table.insert(right_items, { Attribute = { Intensity = 'Normal' } })
+            table.insert(right_items, { Background = { Color = 'none' } })
+        end
+
         table.insert(right_items, { Foreground = { Color = '#c6c6c6' } })
         table.insert(right_items, { Text = ' ' .. wezterm.strftime('%Y/%m/%d %H:%M:%S') .. ' ' })
 
