@@ -17,7 +17,7 @@ end
 -- wezterm.GLOBAL.connection_status = { text, state('connecting'|'ok'|'error'), expires_at }
 -- Read by appearance.lua's update-status handler to render a status-bar indicator.
 -- Also fires a toast immediately, since update-status can't repaint mid blocking call
--- (fetch_directories / ssh connect run synchronously on the GUI thread).
+-- (list_directory / ssh connect run synchronously on the GUI thread).
 local function set_connection_status(window, text, state, ttl)
     log('status[' .. state .. ']: ' .. text .. ' (window=' .. tostring(window) .. ')')
     wezterm.GLOBAL.connection_status = {
@@ -106,59 +106,83 @@ local function parse_ssh_hosts()
     return hosts
 end
 
-local function fetch_directories(window, host_id)
+-- Single-quote a value for safe use in a remote shell command (handles spaces / symbols
+-- in directory names, e.g. from `find` output).
+local function shell_quote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- host_id 上の path 直下のサブディレクトリを列挙する (再帰しない)。
+-- path は末尾に '..' を含んでよい: cd + pwd (Windows は Set-Location) 側で正規化
+-- させるので、Lua 側で親パスの文字列計算をしなくて済む。path == '~' はリモートの
+-- ホームディレクトリ (シェルに解決させる)。
+-- 戻り値: { path = 正規化済み絶対パス, dirs = { 絶対パス... } }、失敗時は nil。
+-- quiet は成功時のステータス/トーストを抑制する (階層移動のたびに通知が出ると
+-- うるさいので、初回接続のみ表示する)。
+local function list_directory(window, host_id, path, quiet)
     local cmd
     local is_remote = host_id ~= 'local'
+    -- 1 行目に pwd (正規化済みパス)、2 行目以降に直下のディレクトリを絶対パスで出す
+    local cd_part = path == '~' and 'cd' or ('cd ' .. shell_quote(path))
+    local posix_cmd = cd_part .. ' && pwd && find "$PWD" -mindepth 1 -maxdepth 1 -type d | sort'
     if host_id == 'local' then
         if wezterm.target_triple:match('windows') then
             cmd = {
                 'powershell.exe', '-NoProfile', '-Command',
+                -- Set-Location 失敗時に後続を実行させない (exit code 非 0 で ok=false に落とす)
+                "$ErrorActionPreference='Stop';" ..
                 '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;' ..
-                'Get-ChildItem -Path $HOME -Directory -Recurse -Depth 2 |' ..
-                'Select-Object -ExpandProperty FullName',
+                "Set-Location -LiteralPath '" .. path:gsub("'", "''") .. "';" ..
+                '(Get-Location).Path;' ..
+                'Get-ChildItem -Directory -Force | Select-Object -ExpandProperty FullName',
             }
         else
-            cmd = { 'find', wezterm.home_dir, '-maxdepth', '3', '-type', 'd' }
+            cmd = { 'sh', '-c', posix_cmd }
         end
     elseif host_id:match('^ssh:') then
         local host = host_id:match('^ssh:(.+)$')
-        cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                host, 'find ~ -maxdepth 3 -type d' }
+        cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, posix_cmd }
     elseif host_id:match('^wsl:') then
         local distro = host_id:match('^wsl:(.+)$')
-        cmd = { 'wsl', '-d', distro, 'sh', '-c', 'find ~ -maxdepth 3 -type d' }
+        cmd = { 'wsl', '-d', distro, 'sh', '-c', posix_cmd }
     else
-        return {}
+        return nil
     end
 
-    if is_remote then
+    if is_remote and not quiet then
         set_connection_status(window, '接続中: ' .. host_id, 'connecting', 30)
     end
 
-    wezterm.log_info('[fetch_directories] host=' .. host_id .. ' cmd=' .. table.concat(cmd, ' '))
+    wezterm.log_info('[list_directory] host=' .. host_id .. ' path=' .. path)
     local ok, stdout, stderr = wezterm.run_child_process(cmd)
-    wezterm.log_info('[fetch_directories] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout .. ' stderr=' .. (stderr or ''))
+    wezterm.log_info('[list_directory] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout .. ' stderr=' .. (stderr or ''))
     if not ok then
-        if is_remote then
-            local detail = stderr and stderr:gsub('%s+$', '') or ''
-            set_connection_status(window, '接続失敗: ' .. host_id .. (detail ~= '' and (' (' .. detail .. ')') or ''), 'error', 10)
-        end
-        return {}
+        local detail = stderr and stderr:gsub('%s+$', '') or ''
+        set_connection_status(window, '一覧取得失敗: ' .. host_id .. (detail ~= '' and (' (' .. detail .. ')') or ''), 'error', 10)
+        return nil
     end
     stdout = stdout:gsub('%z', ''):gsub('\r', '')
-    local dirs = {}
+    local cur, dirs = nil, {}
     for line in stdout:gmatch('[^\n]+') do
-        if line ~= '' then table.insert(dirs, line) end
+        if line ~= '' then
+            if not cur then
+                cur = line
+            else
+                table.insert(dirs, line)
+            end
+        end
     end
-    wezterm.log_info('[fetch_directories] found ' .. #dirs .. ' dirs')
-    if #dirs > 0 then wezterm.log_info('[fetch_directories] first=' .. dirs[1]) end
-    table.sort(dirs)
+    if not cur then
+        set_connection_status(window, '一覧取得失敗: ' .. host_id .. ' (出力が空)', 'error', 10)
+        return nil
+    end
+    wezterm.log_info('[list_directory] cwd=' .. cur .. ' found ' .. #dirs .. ' dir(s)')
 
-    if is_remote then
-        set_connection_status(window, '接続成功: ' .. host_id .. ' (' .. #dirs .. ' dirs)', 'ok', 5)
+    if is_remote and not quiet then
+        set_connection_status(window, '接続成功: ' .. host_id, 'ok', 5)
     end
 
-    return dirs
+    return { path = cur, dirs = dirs }
 end
 
 local function find_existing_project(host_id, cwd)
@@ -302,12 +326,6 @@ local function build_project_choices()
     end
 
     return choices, projects
-end
-
--- Single-quote a value for safe use in a remote shell command (handles spaces / symbols
--- in directory names, e.g. from `find` output).
-local function shell_quote(s)
-    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
 -- Build SSH args for spawn_tab / SwitchToWorkspace spawn
@@ -689,16 +707,32 @@ function M.project_launcher_action()
     end)
 end
 
--- State handed from the host-selector callback to the 'workspace-dir-select' event
--- handler below. Must live in wezterm.GLOBAL, not a module-local: wezterm evaluates
+-- State handed to the 'workspace-dir-select' event handler below (host_id + browsing
+-- path). Must live in wezterm.GLOBAL, not a module-local: wezterm evaluates
 -- the config in a pool of Lua contexts, and the EmitEvent dispatch can run the handler
 -- in a different context from the one that set the state (observed as "fired with no
 -- pending state"). GLOBAL is the only store shared across those contexts; JSON is used
 -- because GLOBAL tables come back as userdata proxies.
 
--- Opens the directory selector. Runs as a normal event handler (via EmitEvent) rather
--- than inside the host InputSelector's action callback -- see the comment at the emit
--- site for why the nested/call_after variants silently break in this build.
+-- Open (or re-open) the directory browser at `path`. Always goes through
+-- EmitEvent instead of opening the InputSelector directly: in this wezterm build,
+-- continuations set up inside an InputSelector action callback are unreliable --
+-- a directly nested selector renders but its Enter callback never fires, and
+-- wezterm.time.call_after scheduled there never fires at all (wezterm/wezterm
+-- #3026 territory). EmitEvent goes through the normal action-dispatch queue,
+-- so the handler runs after the current overlay has fully closed. This also makes
+-- descend/ascend navigation (selector -> selector) work for free.
+local function browse_directory(window, pane, host_id, path, quiet)
+    wezterm.GLOBAL.pending_dir_select = wezterm.json_encode({
+        host_id = host_id,
+        path = path,
+        quiet = quiet or false,
+    })
+    window:perform_action(act.EmitEvent 'workspace-dir-select', pane)
+end
+
+-- VS Code のフォルダ選択風ディレクトリブラウザ。ホームから始めて 1 階層ずつ
+-- 降りる/昇る。「ここでワークスペース作成」を選んだ時点のディレクトリで確定する。
 wezterm.on('workspace-dir-select', function(window, pane)
     local raw = wezterm.GLOBAL.pending_dir_select
     wezterm.GLOBAL.pending_dir_select = nil
@@ -711,23 +745,52 @@ wezterm.on('workspace-dir-select', function(window, pane)
         log('workspace-dir-select: failed to parse pending state, ignoring: ' .. tostring(p))
         return
     end
-    local host_id, dir_scope = p.host_id, p.dir_scope
-    log('workspace-dir-select: opening directory InputSelector with ' .. #p.dir_choices
-        .. ' choice(s), window=' .. tostring(window) .. ' pane=' .. tostring(pane))
+    local host_id = p.host_id
+    local listing = list_directory(window, host_id, p.path, p.quiet)
+    if not listing then
+        log('workspace-dir-select: listing failed for path=' .. tostring(p.path) .. ', aborting')
+        return
+    end
+    local cur = listing.path
+    local sep = cur:find('\\') and '\\' or '/'
+    local dir_scope = 'new_ws_dir:' .. host_id
+
+    local sub_choices = {}
+    for _, d in ipairs(listing.dirs) do
+        local name = d:match('[^/\\]+$') or d
+        table.insert(sub_choices, { id = d, label = '  ' .. name })
+    end
+    -- 過去にワークスペースとして選んだことのあるディレクトリを上に (同点はラベル昇順)
+    frecency.sort_by_frecency(sub_choices, dir_scope)
+
+    local choices = {
+        { id = '.', label = '  ここでワークスペース作成 (' .. cur .. ')' },
+        { id = '..', label = '  .. (親ディレクトリへ)' },
+    }
+    for _, c in ipairs(sub_choices) do table.insert(choices, c) end
+
+    log('workspace-dir-select: browsing ' .. cur .. ' with ' .. #sub_choices .. ' subdir(s)')
     window:perform_action(
         act.InputSelector {
-            title = 'New Workspace - Select Directory',
-            choices = p.dir_choices,
+            title = 'New Workspace - ' .. cur,
+            choices = choices,
             fuzzy = true,
-            action = wezterm.action_callback(function(dir_window, dir_pane, cwd)
-                log('directory selected: cwd=' .. tostring(cwd)
-                    .. ' host_id=' .. tostring(host_id)
-                    .. ' dir_window=' .. tostring(dir_window)
-                    .. ' dir_pane=' .. tostring(dir_pane))
-                if not cwd then
-                    log('  -> cancelled (no cwd)')
+            action = wezterm.action_callback(function(dir_window, dir_pane, id)
+                log('directory choice: id=' .. tostring(id) .. ' at ' .. cur)
+                if not id then
+                    log('  -> cancelled')
                     return
                 end
+                if id == '..' then
+                    -- '..' の解決は list_directory の cd + pwd に任せる
+                    browse_directory(dir_window, dir_pane, host_id, cur .. sep .. '..', true)
+                    return
+                end
+                if id ~= '.' then
+                    browse_directory(dir_window, dir_pane, host_id, id, true)
+                    return
+                end
+                local cwd = cur
                 frecency.touch(dir_scope, cwd)
                 local ok, err = pcall(function()
                     local existing = find_existing_project(host_id, cwd)
@@ -793,36 +856,10 @@ function M.create_workspace_action()
                         return
                     end
                     frecency.touch('new_ws_host', host_id)
-                    local dirs = fetch_directories(host_window, host_id)
-                    log('  fetch_directories returned ' .. #dirs .. ' dir(s)')
-                    if #dirs == 0 then
-                        if host_id == 'local' then
-                            host_window:toast_notification('WezTerm', 'No directories found on local', nil, 3000)
-                        end
-                        log('  -> no directories, stopping here')
-                        return
-                    end
-                    local dir_choices = {}
-                    for _, d in ipairs(dirs) do
-                        table.insert(dir_choices, { id = d, label = d })
-                    end
-                    local dir_scope = 'new_ws_dir:' .. host_id
-                    frecency.sort_by_frecency(dir_choices, dir_scope)
-                    -- Hand off to the 'workspace-dir-select' event handler instead of opening
-                    -- the second InputSelector here. In this wezterm build, continuations set
-                    -- up inside an InputSelector action callback are unreliable: a directly
-                    -- nested selector renders but its Enter callback never fires, and
-                    -- wezterm.time.call_after scheduled here never fires at all (wezterm/wezterm
-                    -- #3026 territory). EmitEvent goes through the normal action-dispatch
-                    -- queue, so the handler runs after this overlay has fully closed.
-                    wezterm.GLOBAL.pending_dir_select = wezterm.json_encode({
-                        host_id = host_id,
-                        dir_choices = dir_choices,
-                        dir_scope = dir_scope,
-                    })
-                    log('  emitting workspace-dir-select with ' .. #dir_choices .. ' choice(s)')
-                    host_window:perform_action(act.EmitEvent 'workspace-dir-select', host_pane)
-                    log('  perform_action(EmitEvent workspace-dir-select) returned')
+                    -- ホームディレクトリからブラウズ開始。'~' はリモートシェルに解決させる
+                    local home = host_id == 'local' and wezterm.home_dir or '~'
+                    log('  starting directory browser at ' .. home)
+                    browse_directory(host_window, host_pane, host_id, home, false)
                 end),
             },
             pane
