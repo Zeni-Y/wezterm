@@ -389,6 +389,21 @@ local function switch_or_start_project(window, pane, id)
     end
 end
 
+-- Return display label for a workspace: basename(host) or basename
+function M.get_workspace_display(ws_name)
+    local projects = load_projects()
+    local project = projects[ws_name]
+    if not project then return ws_name end
+    local cwd = project.cwd or ''
+    local basename = cwd:match('[^\\/]+$') or cwd
+    local host = project.ssh_host or (type(project.wsl_distro) == 'string' and project.wsl_distro)
+    if host then
+        return basename .. '(' .. host .. ')'
+    else
+        return basename
+    end
+end
+
 -- Switch to workspace by 1-based index (sorted alphabetically)
 function M.switch_workspace_by_index_action(n)
     return wezterm.action_callback(function(window, pane)

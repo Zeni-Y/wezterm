@@ -8,6 +8,7 @@ local keybinds = require 'keybinds'
 -- Misc
 config.automatically_reload_config = true
 config.scrollback_lines = 30000
+config.enable_kitty_graphics = true
 
 -- Apply modules
 appearance.apply(config)

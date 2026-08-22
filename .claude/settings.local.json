@@ -4,7 +4,11 @@
       "Bash(wsl --list)",
       "Bash(wsl -l)",
       "Bash(find C:Userszeki1.configweztermreferencesdotfiles -name *.lua -o -name wezterm*)",
-      "Bash(find C:Userszeki1.configweztermreferencesdotfiles -path *wezterm*)"
+      "Bash(find C:Userszeki1.configweztermreferencesdotfiles -path *wezterm*)",
+      "WebFetch(domain:nyosegawa.com)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:ccusage.com)"
     ]
   }
 }

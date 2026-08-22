@@ -96,15 +96,16 @@ function M.apply(config)
         local left_items = {}
         for i, ws in ipairs(all_workspaces) do
             local prefix = tostring(i) .. ':'
+            local ws_label = workspace.get_workspace_display(ws)
             if ws == active_ws then
-                local display = pane_context and (ws .. ': ' .. pane_context) or ws
+                local display = pane_context and (ws_label .. ': ' .. pane_context) or ws_label
                 table.insert(left_items, { Foreground = { Color = '#d7af00' } })
                 table.insert(left_items, { Attribute = { Intensity = 'Bold' } })
                 table.insert(left_items, { Text = '  ' .. prefix .. display .. '  ' })
                 table.insert(left_items, { Attribute = { Intensity = 'Normal' } })
             else
                 table.insert(left_items, { Foreground = { Color = '#5c6370' } })
-                table.insert(left_items, { Text = '  ' .. prefix .. ws .. '  ' })
+                table.insert(left_items, { Text = '  ' .. prefix .. ws_label .. '  ' })
             end
         end
 
