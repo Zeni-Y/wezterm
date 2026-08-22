@@ -707,21 +707,29 @@ function M.project_launcher_action()
     end)
 end
 
--- State handed to the 'workspace-dir-select' event handler below (host_id + browsing
--- path). Must live in wezterm.GLOBAL, not a module-local: wezterm evaluates
--- the config in a pool of Lua contexts, and the EmitEvent dispatch can run the handler
--- in a different context from the one that set the state (observed as "fired with no
--- pending state"). GLOBAL is the only store shared across those contexts; JSON is used
--- because GLOBAL tables come back as userdata proxies.
+-- ============================================
+-- New-workspace flow (host selector -> directory browser)
+-- ============================================
+-- RELIABILITY RULE: every wezterm.on / wezterm.action_callback in this flow is
+-- registered at config-eval time (module top level), never at runtime inside
+-- another callback or event handler. wezterm evaluates the config in a pool of
+-- Lua contexts, and event/callback dispatch can land in any context of the pool.
+-- A callback registered at runtime exists only in the one context that happened
+-- to run that code, so dispatch to another context is a silent no-op -- this was
+-- the recurring 「選んでも無反応」 bug (first the nested-selector variant, then
+-- the callback created inside the 'workspace-dir-select' handler). Eval-time
+-- registrations run identically in every pool context, so the callback exists
+-- everywhere. Dynamic state is passed through wezterm.GLOBAL as JSON instead
+-- (GLOBAL is shared across contexts; JSON because GLOBAL tables come back as
+-- userdata proxies).
 
 -- Open (or re-open) the directory browser at `path`. Always goes through
--- EmitEvent instead of opening the InputSelector directly: in this wezterm build,
--- continuations set up inside an InputSelector action callback are unreliable --
--- a directly nested selector renders but its Enter callback never fires, and
--- wezterm.time.call_after scheduled there never fires at all (wezterm/wezterm
--- #3026 territory). EmitEvent goes through the normal action-dispatch queue,
--- so the handler runs after the current overlay has fully closed. This also makes
--- descend/ascend navigation (selector -> selector) work for free.
+-- EmitEvent instead of opening the InputSelector directly: continuations set up
+-- inside an InputSelector action callback are unreliable in this build (a nested
+-- selector renders but its Enter callback never fires; call_after scheduled there
+-- never fires -- wezterm/wezterm #3026 territory). EmitEvent goes through the
+-- normal action-dispatch queue, so the handler runs after the current overlay has
+-- fully closed. This also makes descend/ascend navigation work for free.
 local function browse_directory(window, pane, host_id, path, quiet)
     wezterm.GLOBAL.pending_dir_select = wezterm.json_encode({
         host_id = host_id,
@@ -730,6 +738,64 @@ local function browse_directory(window, pane, host_id, path, quiet)
     })
     window:perform_action(act.EmitEvent 'workspace-dir-select', pane)
 end
+
+-- Enter callback of the directory-browser InputSelector (eval-time registration,
+-- see RELIABILITY RULE above). Browsing context (host_id / current path) comes from
+-- wezterm.GLOBAL.dir_browse_ctx, set by the 'workspace-dir-select' handler right
+-- before it opens the selector.
+local dir_select_action = wezterm.action_callback(function(dir_window, dir_pane, id)
+    local raw = wezterm.GLOBAL.dir_browse_ctx
+    if not raw then
+        log('dir_select_action fired with no browse ctx, ignoring')
+        return
+    end
+    local ok_parse, ctx = pcall(wezterm.json_parse, raw)
+    if not ok_parse or not ctx then
+        log('dir_select_action: failed to parse browse ctx, ignoring: ' .. tostring(ctx))
+        return
+    end
+    local host_id, cur, sep = ctx.host_id, ctx.path, ctx.sep
+    log('directory choice: id=' .. tostring(id) .. ' at ' .. cur .. ' (host=' .. host_id .. ')')
+    if not id then
+        wezterm.GLOBAL.dir_browse_ctx = nil
+        log('  -> cancelled')
+        return
+    end
+    if id == '..' then
+        -- '..' の解決は list_directory の cd + pwd に任せる
+        browse_directory(dir_window, dir_pane, host_id, cur .. sep .. '..', true)
+        return
+    end
+    if id ~= '.' then
+        browse_directory(dir_window, dir_pane, host_id, id, true)
+        return
+    end
+    -- '.' = ここでワークスペース作成
+    wezterm.GLOBAL.dir_browse_ctx = nil
+    local cwd = cur
+    frecency.touch('new_ws_dir:' .. host_id, cwd)
+    local ok, err = pcall(function()
+        local existing = find_existing_project(host_id, cwd)
+        log('  find_existing_project -> ' .. tostring(existing and existing.workspace or nil))
+        if existing then
+            dir_window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
+            switch_or_start_project(dir_window, dir_pane, 'project:' .. existing.workspace)
+            return
+        end
+        local project = build_new_project(host_id, cwd)
+        log('  build_new_project -> workspace=' .. project.workspace)
+        save_project(project)
+        log('  save_project done, calling switch_or_start_project')
+        switch_or_start_project(dir_window, dir_pane, 'project:' .. project.workspace)
+        log('  switch_or_start_project call returned')
+    end)
+    if not ok then
+        wezterm.log_error('[create_workspace_action] ' .. tostring(err))
+        set_connection_status(dir_window, 'エラー: ' .. tostring(err), 'error', 12)
+    else
+        log('  directory-select handler completed without error')
+    end
+end)
 
 -- VS Code のフォルダ選択風ディレクトリブラウザ。ホームから始めて 1 階層ずつ
 -- 降りる/昇る。「ここでワークスペース作成」を選んだ時点のディレクトリで確定する。
@@ -753,7 +819,6 @@ wezterm.on('workspace-dir-select', function(window, pane)
     end
     local cur = listing.path
     local sep = cur:find('\\') and '\\' or '/'
-    local dir_scope = 'new_ws_dir:' .. host_id
 
     local sub_choices = {}
     for _, d in ipairs(listing.dirs) do
@@ -761,7 +826,7 @@ wezterm.on('workspace-dir-select', function(window, pane)
         table.insert(sub_choices, { id = d, label = '  ' .. name })
     end
     -- 過去にワークスペースとして選んだことのあるディレクトリを上に (同点はラベル昇順)
-    frecency.sort_by_frecency(sub_choices, dir_scope)
+    frecency.sort_by_frecency(sub_choices, 'new_ws_dir:' .. host_id)
 
     local choices = {
         { id = '.', label = '  ここでワークスペース作成 (' .. cur .. ')' },
@@ -769,58 +834,47 @@ wezterm.on('workspace-dir-select', function(window, pane)
     }
     for _, c in ipairs(sub_choices) do table.insert(choices, c) end
 
+    -- dir_select_action が読む文脈。選択された id ('.'/'..'/絶対パス) だけでは
+    -- 「どこを見ていたか」が分からないので GLOBAL 経由で渡す
+    wezterm.GLOBAL.dir_browse_ctx = wezterm.json_encode({
+        host_id = host_id,
+        path = cur,
+        sep = sep,
+    })
+
     log('workspace-dir-select: browsing ' .. cur .. ' with ' .. #sub_choices .. ' subdir(s)')
     window:perform_action(
         act.InputSelector {
             title = 'New Workspace - ' .. cur,
             choices = choices,
             fuzzy = true,
-            action = wezterm.action_callback(function(dir_window, dir_pane, id)
-                log('directory choice: id=' .. tostring(id) .. ' at ' .. cur)
-                if not id then
-                    log('  -> cancelled')
-                    return
-                end
-                if id == '..' then
-                    -- '..' の解決は list_directory の cd + pwd に任せる
-                    browse_directory(dir_window, dir_pane, host_id, cur .. sep .. '..', true)
-                    return
-                end
-                if id ~= '.' then
-                    browse_directory(dir_window, dir_pane, host_id, id, true)
-                    return
-                end
-                local cwd = cur
-                frecency.touch(dir_scope, cwd)
-                local ok, err = pcall(function()
-                    local existing = find_existing_project(host_id, cwd)
-                    log('  find_existing_project -> ' .. tostring(existing and existing.workspace or nil))
-                    if existing then
-                        dir_window:toast_notification('WezTerm', 'Already exists: ' .. existing.workspace, nil, 3000)
-                        switch_or_start_project(dir_window, dir_pane, 'project:' .. existing.workspace)
-                        return
-                    end
-                    local project = build_new_project(host_id, cwd)
-                    log('  build_new_project -> workspace=' .. project.workspace)
-                    save_project(project)
-                    log('  save_project done, calling switch_or_start_project')
-                    switch_or_start_project(dir_window, dir_pane, 'project:' .. project.workspace)
-                    log('  switch_or_start_project call returned')
-                end)
-                if not ok then
-                    wezterm.log_error('[create_workspace_action] ' .. tostring(err))
-                    set_connection_status(dir_window, 'エラー: ' .. tostring(err), 'error', 12)
-                else
-                    log('  directory-select handler completed without error')
-                end
-            end),
+            action = dir_select_action,
         },
         pane
     )
     log('workspace-dir-select: perform_action(directory InputSelector) returned')
 end)
 
--- Create workspace action: select host → select directory → save & open
+-- Enter callback of the host InputSelector (eval-time registration, see
+-- RELIABILITY RULE above).
+-- IMPORTANT: use the window/pane wezterm hands to *this* callback, not the ones
+-- from create_workspace_action. Once the host-selector overlay closes, the outer
+-- `pane` id can already be stale ("pane id N is not valid"), which silently
+-- aborts perform_action() with no visible error.
+local host_select_action = wezterm.action_callback(function(host_window, host_pane, host_id)
+    log('host selected: host_id=' .. tostring(host_id) .. ' host_window=' .. tostring(host_window) .. ' host_pane=' .. tostring(host_pane))
+    if not host_id then
+        log('  -> cancelled (no host_id)')
+        return
+    end
+    frecency.touch('new_ws_host', host_id)
+    -- ホームディレクトリからブラウズ開始。'~' はリモートシェルに解決させる
+    local home = host_id == 'local' and wezterm.home_dir or '~'
+    log('  starting directory browser at ' .. home)
+    browse_directory(host_window, host_pane, host_id, home, false)
+end)
+
+-- Create workspace action: select host → browse directories → save & open
 function M.create_workspace_action()
     return wezterm.action_callback(function(window, pane)
         local host_choices = { { id = 'local', label = '  local' } }
@@ -844,23 +898,7 @@ function M.create_workspace_action()
                 title = 'New Workspace - Select Host',
                 choices = host_choices,
                 fuzzy = true,
-                -- IMPORTANT: use the window/pane wezterm hands to *this* callback, not the
-                -- outer create_workspace_action ones. Once the host-selector overlay closes,
-                -- the outer `pane` id can already be stale ("pane id N is not valid"), which
-                -- silently aborted perform_action() with no visible error -- that was the
-                -- root cause of the "no reaction" bug.
-                action = wezterm.action_callback(function(host_window, host_pane, host_id)
-                    log('host selected: host_id=' .. tostring(host_id) .. ' host_window=' .. tostring(host_window) .. ' host_pane=' .. tostring(host_pane))
-                    if not host_id then
-                        log('  -> cancelled (no host_id)')
-                        return
-                    end
-                    frecency.touch('new_ws_host', host_id)
-                    -- ホームディレクトリからブラウズ開始。'~' はリモートシェルに解決させる
-                    local home = host_id == 'local' and wezterm.home_dir or '~'
-                    log('  starting directory browser at ' .. home)
-                    browse_directory(host_window, host_pane, host_id, home, false)
-                end),
+                action = host_select_action,
             },
             pane
         )
