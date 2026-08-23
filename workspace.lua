@@ -2,6 +2,7 @@ local wezterm = require 'wezterm'
 local act = wezterm.action
 local mux = wezterm.mux
 local frecency = require 'frecency'
+local dircache = require 'dircache'
 
 local M = {}
 
@@ -112,80 +113,292 @@ local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
--- host_id 上の path 直下のサブディレクトリを列挙する (再帰しない)。
--- path は末尾に '..' を含んでよい: cd + pwd (Windows は Set-Location) 側で正規化
--- させるので、Lua 側で親パスの文字列計算をしなくて済む。path == '~' はリモートの
--- ホームディレクトリ (シェルに解決させる)。
--- 戻り値: { path = 正規化済み絶対パス, dirs = { 絶対パス... } }、失敗時は nil。
--- quiet は成功時のステータス/トーストを抑制する (階層移動のたびに通知が出ると
--- うるさいので、初回接続のみ表示する)。
-local function list_directory(window, host_id, path, quiet)
-    local cmd
-    local is_remote = host_id ~= 'local'
-    -- 1 行目に pwd (正規化済みパス)、2 行目以降に直下のディレクトリを絶対パスで出す
+-- ============================================
+-- ディレクトリ一覧 (先読み + 永続キャッシュ)
+-- ============================================
+-- ディレクトリブラウザは 1 階層降りるたびに InputSelector を開き直すので、
+-- そこで毎回 wsl.exe / ssh を同期起動していると選択のたびに GUI が固まる。
+-- 1 回の取得で深さ dircache.PREFETCH_DEPTH までまとめて舐め、「親 -> 子一覧」に
+-- 畳んで永続キャッシュへ入れておくことで、以降の上下移動はプロセス起動なしで描画する。
+
+-- 走査から外すディレクトリ名。**一覧には出す** (降りようと思えば降りられる) が、
+-- 先読みの再帰対象からは外す。node_modules や .git の中まで先読みすると 1 回の
+-- 取得が桁違いに重くなり、先読みの意味が無くなるため。
+local PRUNE_NAMES = {
+    '.git', '.hg', '.svn',
+    'node_modules', '.pnpm-store', '.yarn', '.bun',
+    '.cache', '.npm', '.cargo', '.rustup', '.gradle', '.m2', '.nuget',
+    '.venv', 'venv', '__pycache__', '.mypy_cache', '.ruff_cache', '.pytest_cache',
+    '.direnv', '.terraform', '.next', '.nuxt', '.svelte-kit',
+    'target', 'dist', 'build', '.Trash',
+    -- Windows / リモート開発サーバの実体。数万ディレクトリ級で先読みを潰すので必ず外す
+    'AppData', '$Recycle.Bin', '$RECYCLE.BIN', 'Application Data', 'Local Settings',
+    '.vscode-server', '.cursor-server', '.windsurf-server',
+}
+
+-- 病的に広いツリー (共有ドライブなど) を掴んだときに GUI を止めないための保険
+local SCAN_MAX_ENTRIES = 20000
+
+-- PowerShell の単一引用符文字列用のエスケープ
+local function ps_quote(s)
+    return "'" .. tostring(s):gsub("'", "''") .. "'"
+end
+
+-- POSIX 側の走査コマンド。出力は 1 行目が pwd (正規化済み絶対パス)、
+-- 2 行目以降が './a/b' 形式の相対パス。
+-- 絶対パスではなく相対パスで出すのは、`find "$PWD"` の二重引用符を避けるため。
+-- SSH の非同期暖機ではこの文字列を PowerShell の単一引用符文字列に埋めて渡すので、
+-- 二重引用符が混ざると PowerShell 5.1 のネイティブコマンド引数渡しで壊れる。
+local function posix_scan_cmd(path, depth)
+    local names = {}
+    for _, n in ipairs(PRUNE_NAMES) do
+        table.insert(names, '-name ' .. shell_quote(n))
+    end
     local cd_part = path == '~' and 'cd' or ('cd ' .. shell_quote(path))
-    local posix_cmd = cd_part .. ' && pwd && find "$PWD" -mindepth 1 -maxdepth 1 -type d | sort'
+    -- prune 対象も -print しているのは「降りないだけで一覧からは消さない」ため。
+    -- 末尾の `| sort` は並べ替えついでに find の終了ステータス (アクセス不能な
+    -- ディレクトリがあると 1 になる) を握り潰す役目も兼ねる。
+    return cd_part .. ' && pwd && find . -mindepth 1 -maxdepth ' .. depth ..
+        ' -type d \\( \\( ' .. table.concat(names, ' -o ') ..
+        ' \\) -prune -print -o -print \\) 2>/dev/null | sort'
+end
+
+-- ローカル Windows 用。Get-ChildItem -Recurse には prune が無いので幅優先で自前に回す。
+local function powershell_scan_script(path, depth)
+    local names = {}
+    for _, n in ipairs(PRUNE_NAMES) do
+        table.insert(names, ps_quote(n))
+    end
+    return "$ErrorActionPreference='Stop';" ..
+        '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;' ..
+        -- Set-Location 失敗時に後続を実行させない (exit code 非 0 で ok=false に落とす)
+        'Set-Location -LiteralPath ' .. ps_quote(path) .. ';' ..
+        '$root=(Get-Location).Path;' ..
+        '$root;' ..
+        '$prune=@(' .. table.concat(names, ',') .. ');' ..
+        '$q=New-Object System.Collections.Queue;' ..
+        '$q.Enqueue(@($root,0));' ..
+        '$emitted=0;' ..
+        'while($q.Count -gt 0 -and $emitted -lt ' .. SCAN_MAX_ENTRIES .. '){' ..
+        '$it=$q.Dequeue();$d=$it[1]+1;' ..
+        '$kids=@(Get-ChildItem -LiteralPath $it[0] -Directory -Force -ErrorAction SilentlyContinue);' ..
+        'foreach($k in $kids){' ..
+        '$k.FullName;$emitted++;' ..
+        -- @($a,$d) の $d は必ず変数に取っておく。@($a,$b+1) と書くと PowerShell は
+        -- カンマ演算子を + より優先して ($a,$b)+1 = 3 要素の配列と解釈し、
+        -- 深さが加算されないまま無限に降りていく
+        'if($d -lt ' .. depth .. ' -and $prune -notcontains $k.Name){$q.Enqueue(@($k.FullName,$d))}' ..
+        '}}'
+end
+
+local function scan_command(host_id, path, depth)
     if host_id == 'local' then
         if wezterm.target_triple:match('windows') then
-            cmd = {
-                'powershell.exe', '-NoProfile', '-Command',
-                -- Set-Location 失敗時に後続を実行させない (exit code 非 0 で ok=false に落とす)
-                "$ErrorActionPreference='Stop';" ..
-                '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;' ..
-                "Set-Location -LiteralPath '" .. path:gsub("'", "''") .. "';" ..
-                '(Get-Location).Path;' ..
-                'Get-ChildItem -Directory -Force | Select-Object -ExpandProperty FullName',
-            }
-        else
-            cmd = { 'sh', '-c', posix_cmd }
+            return { 'powershell.exe', '-NoProfile', '-Command', powershell_scan_script(path, depth) }
         end
+        return { 'sh', '-c', posix_scan_cmd(path, depth) }
     elseif host_id:match('^ssh:') then
         local host = host_id:match('^ssh:(.+)$')
-        cmd = { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, posix_cmd }
+        return { 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, posix_scan_cmd(path, depth) }
     elseif host_id:match('^wsl:') then
         local distro = host_id:match('^wsl:(.+)$')
         -- --exec 必須: なしだと wsl.exe が引数をスペースで再連結してシェルに渡すため
         -- クォートが落ち、`sh -c cd` までしか意図通り動かない。残りの pwd/find は
         -- wezterm.exe の cwd (インストール先) で実行されてしまう
-        cmd = { 'wsl', '-d', distro, '--exec', 'sh', '-c', posix_cmd }
-    else
-        return nil
+        return { 'wsl', '-d', distro, '--exec', 'sh', '-c', posix_scan_cmd(path, depth) }
     end
+    return nil
+end
+
+-- 走査出力を { root, 絶対パスの配列 } に分解する。
+local function parse_scan_output(stdout)
+    -- PowerShell 5.1 の Set-Content -Encoding utf8 は BOM を付ける
+    stdout = stdout:gsub('^\239\187\191', ''):gsub('%z', ''):gsub('\r', '')
+    local root, lines = nil, {}
+    local base = nil
+    for line in stdout:gmatch('[^\n]+') do
+        if line ~= '' then
+            if not root then
+                root = line
+                base = (root:gsub('/+$', '')) -- root が '/' のときに '//foo' を作らない
+            else
+                if line:sub(1, 2) == './' then
+                    line = base .. '/' .. line:sub(3)
+                end
+                if #lines >= SCAN_MAX_ENTRIES then break end
+                table.insert(lines, line)
+            end
+        end
+    end
+    return root, lines
+end
+
+-- 走査結果をキャッシュへ畳み込む。戻り値は root の直下一覧。
+local function absorb_scan(host_id, requested_path, root, lines)
+    local children = dircache.group_by_parent(root, lines, dircache.PREFETCH_DEPTH)
+    dircache.put(host_id, children, requested_path == '~' and root or nil)
+    return children[root] or {}
+end
+
+-- ============================================
+-- 非同期の暖機
+-- ============================================
+-- run_child_process は GUI スレッドを止めるので、鮮度が落ちたキャッシュの取り直しには
+-- background_child_process を使う。結果は待たず子プロセスにファイルへ吐かせ、
+-- 「次にそのホストを触ったとき」に ingest_warm が拾う。反映は 1 手遅れるが、
+-- call_after でのポーリングを持たずに済むぶん壊れにくい (待ち合わせに失敗しても
+-- 単に取り込みが先送りになるだけで、同期取得の経路は無傷)。
+local ASYNC_WARM = true
+
+-- 'C:\Users\foo\bar' -> '/mnt/c/Users/foo/bar' (WSL から Windows 側の一時ファイルへ書かせる)
+local function win_to_wsl_path(p)
+    local drive, rest = p:match('^(%a):[\\/](.*)$')
+    if not drive then return nil end
+    return '/mnt/' .. drive:lower() .. '/' .. (rest:gsub('\\', '/'))
+end
+
+-- 同じホストへの暖機を短時間に何度も投げない。1 回のブラウズで何階層も降りると
+-- そのたびに古いエントリを踏んで暖機が走り、同じ .part を複数のプロセスが
+-- 同時に書いて壊れる (走査自体は数秒で終わるので、この間隔で十分間引ける)
+local WARM_MIN_INTERVAL = 30
+
+local function warm_in_background(host_id, path)
+    if not ASYNC_WARM then return end
+    -- GLOBAL のテーブルは userdata プロキシとして返ってくるので、
+    -- ローカルにコピーして書き戻すのではなく直接添字代入する (pane_projects と同じ扱い)
+    if not wezterm.GLOBAL.warm_last then wezterm.GLOBAL.warm_last = {} end
+    local now = os.time()
+    local last = wezterm.GLOBAL.warm_last[host_id]
+    if last and (now - last) < WARM_MIN_INTERVAL then
+        return
+    end
+    wezterm.GLOBAL.warm_last[host_id] = now
+
+    local final, part = dircache.warm_paths(host_id)
+    dircache.ensure_dir()
+    local depth = dircache.PREFETCH_DEPTH
+    local cmd
+
+    if host_id:match('^wsl:') then
+        local distro = host_id:match('^wsl:(.+)$')
+        local wpart, wfinal = win_to_wsl_path(part), win_to_wsl_path(final)
+        if not wpart or not wfinal then return end
+        -- サブシェルで囲まないと `cd && pwd && find|sort > f` の `>` が最後の sort に
+        -- しか効かず、1 行目の pwd がファイルに入らない
+        cmd = { 'wsl', '-d', distro, '--exec', 'sh', '-c',
+            '( ' .. posix_scan_cmd(path, depth) .. ' ) > ' .. shell_quote(wpart) ..
+            ' && mv ' .. shell_quote(wpart) .. ' ' .. shell_quote(wfinal) }
+    elseif host_id:match('^ssh:') then
+        local host = host_id:match('^ssh:(.+)$')
+        -- リモートにはローカルのファイルへ書けないので、PowerShell 側で受け取って落とす
+        local remote = posix_scan_cmd(path, depth)
+        cmd = { 'powershell.exe', '-NoProfile', '-Command',
+            '& ssh -o BatchMode=yes -o ConnectTimeout=10 ' .. host .. ' ' .. ps_quote(remote) ..
+            ' | Set-Content -LiteralPath ' .. ps_quote(part) .. ' -Encoding utf8;' ..
+            'if($LASTEXITCODE -eq 0){Move-Item -Force -LiteralPath ' .. ps_quote(part) ..
+            ' -Destination ' .. ps_quote(final) .. '}' }
+    elseif host_id == 'local' then
+        if wezterm.target_triple:match('windows') then
+            cmd = { 'powershell.exe', '-NoProfile', '-Command',
+                '& {' .. powershell_scan_script(path, depth) .. '}' ..
+                ' | Set-Content -LiteralPath ' .. ps_quote(part) .. ' -Encoding utf8;' ..
+                'Move-Item -Force -LiteralPath ' .. ps_quote(part) .. ' -Destination ' .. ps_quote(final) }
+        else
+            cmd = { 'sh', '-c',
+                '( ' .. posix_scan_cmd(path, depth) .. ' ) > ' .. shell_quote(part) ..
+                ' && mv ' .. shell_quote(part) .. ' ' .. shell_quote(final) }
+        end
+    else
+        return
+    end
+
+    log('warm (async) host=' .. host_id .. ' path=' .. path)
+    local ok, err = pcall(wezterm.background_child_process, cmd)
+    if not ok then
+        log('warm failed to spawn: ' .. tostring(err))
+    end
+end
+
+-- 前回の暖機が吐いたファイルがあればキャッシュへ取り込んで消す。
+local function ingest_warm(host_id)
+    local final = dircache.warm_paths(host_id)
+    local f = io.open(final, 'r')
+    if not f then return end
+    local content = f:read('*a')
+    f:close()
+    os.remove(final)
+    local root, lines = parse_scan_output(content)
+    if not root then
+        log('warm file for ' .. host_id .. ' was empty, discarded')
+        return
+    end
+    absorb_scan(host_id, nil, root, lines)
+    log('warm ingested host=' .. host_id .. ' root=' .. root .. ' (' .. #lines .. ' dir(s))')
+end
+
+-- ============================================
+-- 同期取得
+-- ============================================
+-- 戻り値: { path = 正規化済み絶対パス, dirs = { 絶対パス... } }、失敗時は nil。
+-- quiet は成功時のステータス/トーストを抑制する (階層移動のたびに通知が出ると
+-- うるさいので、初回接続のみ表示する)。
+local function fetch_listing(window, host_id, path, quiet)
+    local cmd = scan_command(host_id, path, dircache.PREFETCH_DEPTH)
+    if not cmd then return nil end
+    local is_remote = host_id ~= 'local'
 
     if is_remote and not quiet then
         set_connection_status(window, '接続中: ' .. host_id, 'connecting', 30)
     end
 
-    wezterm.log_info('[list_directory] host=' .. host_id .. ' path=' .. path)
+    wezterm.log_info('[list_directory] fetch host=' .. host_id .. ' path=' .. path
+        .. ' depth=' .. dircache.PREFETCH_DEPTH)
     local ok, stdout, stderr = wezterm.run_child_process(cmd)
-    wezterm.log_info('[list_directory] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout .. ' stderr=' .. (stderr or ''))
+    wezterm.log_info('[list_directory] ok=' .. tostring(ok) .. ' stdout_len=' .. #stdout
+        .. ' stderr=' .. (stderr or ''))
     if not ok then
         local detail = stderr and stderr:gsub('%s+$', '') or ''
         set_connection_status(window, '一覧取得失敗: ' .. host_id .. (detail ~= '' and (' (' .. detail .. ')') or ''), 'error', 10)
         return nil
     end
-    stdout = stdout:gsub('%z', ''):gsub('\r', '')
-    local cur, dirs = nil, {}
-    for line in stdout:gmatch('[^\n]+') do
-        if line ~= '' then
-            if not cur then
-                cur = line
-            else
-                table.insert(dirs, line)
-            end
-        end
-    end
-    if not cur then
+
+    local root, lines = parse_scan_output(stdout)
+    if not root then
         set_connection_status(window, '一覧取得失敗: ' .. host_id .. ' (出力が空)', 'error', 10)
         return nil
     end
-    wezterm.log_info('[list_directory] cwd=' .. cur .. ' found ' .. #dirs .. ' dir(s)')
+    local dirs = absorb_scan(host_id, path, root, lines)
+    wezterm.log_info('[list_directory] cwd=' .. root .. ' direct=' .. #dirs
+        .. ' prefetched=' .. #lines .. ' dir(s)')
 
     if is_remote and not quiet then
         set_connection_status(window, '接続成功: ' .. host_id, 'ok', 5)
     end
 
-    return { path = cur, dirs = dirs }
+    return { path = root, dirs = dirs }
+end
+
+-- host_id 上の path 直下のサブディレクトリを列挙する。
+-- キャッシュに当たればプロセスを起動せずに即返す。path == '~' はリモートのホーム
+-- (初回だけシェルに解決させ、以降は解決済みの絶対パスをキャッシュから引く)。
+-- force を立てると鮮度に関係なく取り直す (ブラウザの「再スキャン」項目用)。
+local function list_directory(window, host_id, path, quiet, force)
+    ingest_warm(host_id)
+
+    local key = (path == '~') and dircache.home_of(host_id) or path
+    if key and not force then
+        local dirs, age = dircache.get(host_id, key)
+        if dirs then
+            wezterm.log_info('[list_directory] cache hit host=' .. host_id .. ' path=' .. key
+                .. ' (' .. #dirs .. ' dir(s), age=' .. age .. 's)')
+            if age > dircache.FRESH_TTL then
+                warm_in_background(host_id, key)
+            end
+            return { path = key, dirs = dirs }
+        end
+    end
+
+    return fetch_listing(window, host_id, path, quiet)
 end
 
 local function find_existing_project(host_id, cwd)
@@ -733,11 +946,12 @@ end
 -- never fires -- wezterm/wezterm #3026 territory). EmitEvent goes through the
 -- normal action-dispatch queue, so the handler runs after the current overlay has
 -- fully closed. This also makes descend/ascend navigation work for free.
-local function browse_directory(window, pane, host_id, path, quiet)
+local function browse_directory(window, pane, host_id, path, quiet, force)
     wezterm.GLOBAL.pending_dir_select = wezterm.json_encode({
         host_id = host_id,
         path = path,
         quiet = quiet or false,
+        force = force or false,
     })
     window:perform_action(act.EmitEvent 'workspace-dir-select', pane)
 end
@@ -757,7 +971,7 @@ local dir_select_action = wezterm.action_callback(function(dir_window, dir_pane,
         log('dir_select_action: failed to parse browse ctx, ignoring: ' .. tostring(ctx))
         return
     end
-    local host_id, cur, sep = ctx.host_id, ctx.path, ctx.sep
+    local host_id, cur = ctx.host_id, ctx.path
     log('directory choice: id=' .. tostring(id) .. ' at ' .. cur .. ' (host=' .. host_id .. ')')
     if not id then
         wezterm.GLOBAL.dir_browse_ctx = nil
@@ -765,8 +979,19 @@ local dir_select_action = wezterm.action_callback(function(dir_window, dir_pane,
         return
     end
     if id == '..' then
-        -- '..' の解決は list_directory の cd + pwd に任せる
-        browse_directory(dir_window, dir_pane, host_id, cur .. sep .. '..', true)
+        -- 親は Lua 側で計算する。シェルの cd + pwd に解決させると 1 階層上がるたびに
+        -- プロセス起動が要るが、親は降りてくる途中でキャッシュ済みなので即描画できる
+        local parent = dircache.parent_of(cur)
+        if not parent then
+            log('  -> already at root, staying')
+            parent = cur
+        end
+        browse_directory(dir_window, dir_pane, host_id, parent, true)
+        return
+    end
+    if id == '!rescan' then
+        -- キャッシュを無視して取り直す (新しく作ったディレクトリが出てこないとき用)
+        browse_directory(dir_window, dir_pane, host_id, cur, true, true)
         return
     end
     if id ~= '.' then
@@ -815,34 +1040,35 @@ wezterm.on('workspace-dir-select', function(window, pane)
         return
     end
     local host_id = p.host_id
-    local listing = list_directory(window, host_id, p.path, p.quiet)
+    local listing = list_directory(window, host_id, p.path, p.quiet, p.force)
     if not listing then
         log('workspace-dir-select: listing failed for path=' .. tostring(p.path) .. ', aborting')
         return
     end
     local cur = listing.path
-    local sep = cur:find('\\') and '\\' or '/'
 
     local sub_choices = {}
     for _, d in ipairs(listing.dirs) do
-        local name = d:match('[^/\\]+$') or d
-        table.insert(sub_choices, { id = d, label = '  ' .. name })
+        table.insert(sub_choices, { id = d, label = '  ' .. dircache.basename(d) })
     end
     -- 過去にワークスペースとして選んだことのあるディレクトリを上に (同点はラベル昇順)
     frecency.sort_by_frecency(sub_choices, 'new_ws_dir:' .. host_id)
 
     local choices = {
         { id = '.', label = '  ここでワークスペース作成 (' .. cur .. ')' },
-        { id = '..', label = '  .. (親ディレクトリへ)' },
     }
+    if dircache.parent_of(cur) then
+        table.insert(choices, { id = '..', label = '  .. (親ディレクトリへ)' })
+    end
     for _, c in ipairs(sub_choices) do table.insert(choices, c) end
+    -- キャッシュ経由で描いているので、ここで作ったばかりのディレクトリは出てこないことがある
+    table.insert(choices, { id = '!rescan', label = '  ↻ 再スキャン (キャッシュを無視)' })
 
     -- dir_select_action が読む文脈。選択された id ('.'/'..'/絶対パス) だけでは
     -- 「どこを見ていたか」が分からないので GLOBAL 経由で渡す
     wezterm.GLOBAL.dir_browse_ctx = wezterm.json_encode({
         host_id = host_id,
         path = cur,
-        sep = sep,
     })
 
     log('workspace-dir-select: browsing ' .. cur .. ' with ' .. #sub_choices .. ' subdir(s)')
@@ -877,6 +1103,27 @@ local host_select_action = wezterm.action_callback(function(host_window, host_pa
     browse_directory(host_window, host_pane, host_id, home, false)
 end)
 
+-- WSL のディストロ一覧。leader n を押すたびに wsl.exe を起動すると 0.2 秒ほど
+-- 待たされるうえ、ディストロが増減するのは稀なので wezterm のプロセス寿命だけキャッシュする
+-- (GLOBAL はコンテキスト間で共有され、wezterm 再起動で消える)
+local function wsl_distros()
+    local cached = wezterm.GLOBAL.wsl_distros
+    if cached then
+        local ok, list = pcall(wezterm.json_parse, cached)
+        if ok and type(list) == 'table' then return list end
+    end
+    local distros = {}
+    local ok, stdout, _ = wezterm.run_child_process({ 'wsl', '--list', '--quiet' })
+    if ok then
+        stdout = stdout:gsub('%z', ''):gsub('\r', '')
+        for line in stdout:gmatch('[^\n]+') do
+            if line ~= '' then table.insert(distros, line) end
+        end
+        wezterm.GLOBAL.wsl_distros = wezterm.json_encode(distros)
+    end
+    return distros
+end
+
 -- Create workspace action: select host → browse directories → save & open
 function M.create_workspace_action()
     return wezterm.action_callback(function(window, pane)
@@ -884,14 +1131,8 @@ function M.create_workspace_action()
         for _, host in ipairs(parse_ssh_hosts()) do
             table.insert(host_choices, { id = 'ssh:' .. host, label = '  SSH: ' .. host })
         end
-        local ok, stdout, _ = wezterm.run_child_process({ 'wsl', '--list', '--quiet' })
-        if ok then
-            stdout = stdout:gsub('%z', ''):gsub('\r', '')
-            for line in stdout:gmatch('[^\n]+') do
-                if line ~= '' then
-                    table.insert(host_choices, { id = 'wsl:' .. line, label = '  WSL: ' .. line })
-                end
-            end
+        for _, distro in ipairs(wsl_distros()) do
+            table.insert(host_choices, { id = 'wsl:' .. distro, label = '  WSL: ' .. distro })
         end
 
         frecency.sort_by_frecency(host_choices, 'new_ws_host')
