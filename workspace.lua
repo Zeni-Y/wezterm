@@ -3,6 +3,7 @@ local act = wezterm.action
 local mux = wezterm.mux
 local frecency = require 'frecency'
 local dircache = require 'dircache'
+local favorites = require 'favorites'
 
 local M = {}
 
@@ -471,30 +472,55 @@ local function project_location_label(project)
     return '(' .. host .. '): ' .. cwd
 end
 
-local function build_project_choices()
+-- leader f のランチャー / leader F のお気に入り管理で共有する候補リストを作る。
+-- opts.manage = true のときはお気に入り管理用に、自動オープンのトグル行と
+-- 「定義が消えたお気に入り」(解除できるように) も混ぜる。
+local function build_project_choices(opts)
+    opts = opts or {}
     local projects = load_projects()
     local active = get_active_workspaces()
+    local fav_pos = favorites.position_map()
     local project_items = {}
     local ssh_items = {}
     local seen = {}
+    local by_id = {}
+
+    -- お気に入りは専用セクションに出すので、通常セクションからは外す
+    local function add_item(bucket, item)
+        by_id[item.id] = item
+        if not fav_pos[item.id] then
+            table.insert(bucket, item)
+        end
+    end
 
     for name, project in pairs(projects) do
         seen[name] = true
         local is_active = active[name] and true or false
-        local status = is_active and '● ' or '○ '
-        table.insert(project_items, {
+        add_item(project_items, {
             id = 'project:' .. name,
-            label = '  ' .. status .. project_location_label(project),
+            body = (is_active and '● ' or '○ ') .. project_location_label(project),
             is_active = is_active,
         })
     end
 
     for name, _ in pairs(active) do
         if not seen[name] then
-            table.insert(project_items, {
+            add_item(project_items, {
                 id = 'workspace:' .. name,
-                label = '  ● ' .. name .. ' (ad-hoc)',
+                body = '● ' .. name .. ' (ad-hoc)',
                 is_active = true,
+            })
+        end
+    end
+
+    -- SSH hosts from ~/.ssh/config (not already defined as projects)
+    for _, host in ipairs(parse_ssh_hosts()) do
+        if not seen[host] then
+            local is_active = active[host] and true or false
+            add_item(ssh_items, {
+                id = 'ssh:' .. host,
+                body = (is_active and '● ' or '○ ') .. host,
+                is_active = is_active,
             })
         end
     end
@@ -504,42 +530,46 @@ local function build_project_choices()
         if a.is_active ~= b.is_active then return a.is_active end
         local sa, sb = launcher_scores[a.id] or 0, launcher_scores[b.id] or 0
         if sa ~= sb then return sa > sb end
-        return a.label < b.label
+        return a.body < b.body
     end
 
     table.sort(project_items, launcher_sort)
+    table.sort(ssh_items, launcher_sort)
 
-    -- SSH hosts from ~/.ssh/config (not already defined as projects)
-    for _, host in ipairs(parse_ssh_hosts()) do
-        if not seen[host] then
-            local is_active = active[host] and true or false
-            local status = is_active and '● ' or '○ '
-            table.insert(ssh_items, {
-                id = 'ssh:' .. host,
-                label = '  ' .. status .. host,
-                is_active = is_active,
-            })
+    -- お気に入りは favorites.json の並び順 (= 起動時に開く順) のまま先頭に出す。
+    -- ここだけ frecency で並べ替えないのは、順番自体がユーザーの指定だから。
+    local fav_items = {}
+    for i, id in ipairs(favorites.items()) do
+        local item = by_id[id]
+        if item then
+            table.insert(fav_items, { id = id, body = '★' .. i .. ' ' .. item.body })
+        elseif opts.manage then
+            table.insert(fav_items, { id = id, body = '★' .. i .. ' ✗ 定義なし: ' .. id })
         end
     end
-
-    table.sort(ssh_items, launcher_sort)
 
     -- Assemble with section headers
     local choices = {}
 
-    if #project_items > 0 then
-        table.insert(choices, { id = 'header:', label = '[project]' })
-        for _, item in ipairs(project_items) do
-            table.insert(choices, { id = item.id, label = item.label })
+    local function push_section(header, items)
+        if #items == 0 then return end
+        table.insert(choices, { id = 'header:', label = header })
+        for _, item in ipairs(items) do
+            table.insert(choices, { id = item.id, label = '  ' .. item.body })
         end
     end
 
-    if #ssh_items > 0 then
-        table.insert(choices, { id = 'header:', label = '[ssh]' })
-        for _, item in ipairs(ssh_items) do
-            table.insert(choices, { id = item.id, label = item.label })
-        end
+    if opts.manage then
+        table.insert(choices, {
+            id = 'favorite-option:auto_open',
+            label = (favorites.auto_open_enabled() and '  [x]' or '  [ ]')
+                .. ' WezTerm 起動時にお気に入りを自動で開く',
+        })
     end
+
+    push_section(opts.manage and '[favorite] Enter で ★ 解除' or '[favorite]', fav_items)
+    push_section(opts.manage and '[project] Enter で ★ 追加' or '[project]', project_items)
+    push_section(opts.manage and '[ssh] Enter で ★ 追加' or '[ssh]', ssh_items)
 
     return choices, projects
 end
@@ -556,6 +586,36 @@ local function build_ssh_args(ssh_host, cwd, cmd)
         table.insert(remote, '$SHELL -l')
     end
     return { 'ssh', '-t', ssh_host, table.concat(remote, ' && ') }
+end
+
+-- act.SwitchToWorkspace / mux.spawn_window に渡す spawn テーブルを組み立てる。
+-- 第 2 戻り値は SSH のときだけ「接続中」表示用のラベル (それ以外は nil)。
+local function build_project_spawn(project)
+    local spawn = {}
+    if project and project.ssh_host then
+        local first_tab = project.tabs and project.tabs[1]
+        spawn.args = build_ssh_args(project.ssh_host, project.cwd, first_tab and first_tab.cmd)
+        spawn.domain = { DomainName = 'local' }
+        log('  spawn.args=' .. table.concat(spawn.args, ' '))
+        return spawn, 'ssh:' .. project.ssh_host
+    end
+
+    if project and project.wsl_distro then
+        local distro = project.wsl_distro
+        spawn.cwd = project.cwd
+        if distro == true then
+            spawn.domain = { DomainName = 'WSL' }
+        else
+            spawn.domain = { DomainName = 'WSL:' .. distro }
+        end
+        log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=' .. tostring(spawn.domain.DomainName))
+        return spawn, nil
+    end
+
+    spawn.cwd = project and project.cwd or wezterm.home_dir
+    spawn.domain = { DomainName = 'local' }
+    log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=local')
+    return spawn, nil
 end
 
 -- Verify a newly-spawned workspace actually appeared in the mux. act.SwitchToWorkspace
@@ -699,30 +759,10 @@ local function switch_or_start_project_impl(window, pane, id)
         window:perform_action(act.SwitchToWorkspace { name = name }, pane)
         log('  perform_action(SwitchToWorkspace, no spawn) returned')
     else
-        local spawn = {}
-        local label = name
-        if project and project.ssh_host then
-            local first_tab = project.tabs and project.tabs[1]
-            spawn.args = build_ssh_args(project.ssh_host, project.cwd, first_tab and first_tab.cmd)
-            spawn.domain = { DomainName = 'local' }
-            label = 'ssh:' .. project.ssh_host
-            log('  spawn.args=' .. table.concat(spawn.args, ' '))
+        local spawn, ssh_label = build_project_spawn(project)
+        local label = ssh_label or name
+        if ssh_label then
             set_connection_status(window, '接続中: ' .. label, 'connecting', 15)
-        else
-            if project and project.wsl_distro then
-                local distro = project.wsl_distro
-                spawn.cwd = project.cwd
-                if distro == true then
-                    spawn.domain = { DomainName = 'WSL' }
-                else
-                    spawn.domain = { DomainName = 'WSL:' .. distro }
-                end
-                log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=' .. tostring(spawn.domain.DomainName))
-            else
-                spawn.cwd = project and project.cwd or wezterm.home_dir
-                spawn.domain = { DomainName = 'local' }
-                log('  spawn.cwd=' .. tostring(spawn.cwd) .. ' spawn.domain=local')
-            end
         end
 
         window:perform_action(
@@ -903,7 +943,7 @@ function M.project_launcher_action()
         local choices, _ = build_project_choices()
 
         if #choices == 0 then
-            window:toast_notification('WezTerm', 'No projects found in ' .. projects_dir, nil, 3000)
+            window:toast_notification('WezTerm', 'No projects found in ' .. projects_file, nil, 3000)
             return
         end
 
@@ -1148,5 +1188,138 @@ function M.create_workspace_action()
         )
     end)
 end
+
+-- ============================================
+-- お気に入り (leader F で管理 / 起動時に自動オープン)
+-- ============================================
+-- 管理画面は leader f のランチャーと同じ候補リストを使い、Enter で ★ の付け外しをする。
+-- 1 回選ぶたびに一覧を開き直すので、続けて複数を切り替えられる。開き直しは上の
+-- RELIABILITY RULE に従って EmitEvent 経由で行う (InputSelector のコールバックの中から
+-- 直接 InputSelector を開くと、描画はされても Enter が発火しない)。
+
+local favorites_select_action = wezterm.action_callback(function(window, pane, id)
+    if not id then
+        log('favorites: closed')
+        return
+    end
+
+    if id == 'favorite-option:auto_open' then
+        local enabled = favorites.set_auto_open(not favorites.auto_open_enabled())
+        log('favorites: auto_open -> ' .. tostring(enabled))
+    elseif id:match('^header:') then
+        log('favorites: header row, reopening')
+    else
+        local added = favorites.toggle(id)
+        log('favorites: ' .. (added and 'added ' or 'removed ') .. id)
+    end
+
+    -- 切り替えた結果を反映した一覧で開き直す
+    window:perform_action(act.EmitEvent 'workspace-favorites', pane)
+end)
+
+wezterm.on('workspace-favorites', function(window, pane)
+    local choices = build_project_choices({ manage = true })
+    window:perform_action(
+        act.InputSelector {
+            title = 'Favorites - Enter で ★ 切り替え / Esc で終了',
+            choices = choices,
+            fuzzy = true,
+            action = favorites_select_action,
+        },
+        pane
+    )
+end)
+
+-- Favorites manager action (used by keybinds)
+function M.favorites_action()
+    return wezterm.action_callback(function(window, pane)
+        window:perform_action(act.EmitEvent 'workspace-favorites', pane)
+    end)
+end
+
+-- ============================================
+-- 起動時のお気に入り自動オープン
+-- ============================================
+-- gui-startup は GUI プロセスの起動時に 1 度だけ発火する (設定リロードでは発火しない)。
+-- この時点では GUI ウィンドウが 1 つも無く window:perform_action(SwitchToWorkspace) は
+-- 使えないので、ワークスペースごとに mux.spawn_window でウィンドウを作る。アクティブな
+-- ワークスペース以外のウィンドウは GUI に表示されないので、開くのは 1 画面分だけになる。
+
+local function start_favorite_workspace(id)
+    local ws_name = id:match('^workspace:(.+)$')
+    if ws_name then
+        mux.spawn_window { workspace = ws_name }
+        return ws_name
+    end
+
+    local ssh_host = id:match('^ssh:(.+)$')
+    if ssh_host then
+        mux.spawn_window {
+            workspace = ssh_host,
+            args = build_ssh_args(ssh_host, nil, nil),
+            domain = { DomainName = 'local' },
+        }
+        return ssh_host
+    end
+
+    local name = id:match('^project:(.+)$')
+    if not name then
+        log('gui-startup: unknown favorite id, skipping: ' .. tostring(id))
+        return nil
+    end
+
+    local project = load_projects()[name]
+    if not project then
+        log('gui-startup: no project definition for favorite, skipping: ' .. name)
+        return nil
+    end
+
+    local spawn = build_project_spawn(project)
+    spawn.workspace = name
+    mux.spawn_window(spawn)
+    if project.tabs then
+        log('gui-startup: scheduling setup_project_tabs for ' .. name)
+        setup_project_tabs(project)
+    end
+    return name
+end
+
+wezterm.on('gui-startup', function(cmd)
+    -- `wezterm start -- <cmd>` のように起動コマンドを渡された場合はそちらを優先する
+    if cmd then
+        log('gui-startup: explicit command given, skipping favorites')
+        mux.spawn_window(cmd)
+        return
+    end
+
+    if not favorites.auto_open_enabled() then
+        log('gui-startup: auto_open disabled')
+        mux.spawn_window {}
+        return
+    end
+
+    local first
+    for _, id in ipairs(favorites.items()) do
+        local ok, result = pcall(start_favorite_workspace, id)
+        if ok then
+            first = first or result
+        else
+            wezterm.log_error('[workspace] gui-startup: failed to open favorite '
+                .. tostring(id) .. ': ' .. tostring(result))
+        end
+    end
+
+    -- お気に入りが空 / 全部失敗したときにウィンドウが 1 つも無いと画面に何も出ないので保険
+    if #mux.all_windows() == 0 then
+        log('gui-startup: no favorite window opened, falling back to a default window')
+        mux.spawn_window {}
+        return
+    end
+
+    if first then
+        log('gui-startup: activating workspace ' .. first)
+        mux.set_active_workspace(first)
+    end
+end)
 
 return M

@@ -24,6 +24,7 @@ M.keys = {
     { key = 'f', mods = 'LEADER',       action = workspace.project_launcher_action() },          -- project launcher (fuzzy)
     { key = 'n', mods = 'LEADER',       action = workspace.create_workspace_action() },          -- new workspace (host → dir)
     { key = 'w', mods = 'LEADER',       action = workspace.workspace_list_action() },            -- list workspaces
+    { key = 'F', mods = 'LEADER|SHIFT', action = workspace.favorites_action() },                -- favorites (★ = auto-open on startup)
     { key = 'j', mods = 'LEADER',       action = workspace.switch_workspace_relative_action(-1) }, -- prev workspace
     { key = 'k', mods = 'LEADER',       action = workspace.switch_workspace_relative_action(1) },  -- next workspace
     { key = '1', mods = 'LEADER',       action = workspace.switch_workspace_by_index_action(1) },  -- workspace 1
